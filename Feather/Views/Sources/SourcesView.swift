@@ -17,6 +17,7 @@ import NimbleViews
 import NukeUI
 import Nuke
 import UIKit
+import MachO
 
 // MARK: - Appearance-aware application colors
 enum AppStoreTheme {
@@ -997,6 +998,93 @@ private struct XSignCatalogSnapshot: Sendable {
     var todayCategoryGroups: [XSignStoreCategory] = []
 }
 
+
+enum XSignTamperGuard {
+    private static let expectedBundleHash = "" // __XSIGN_BUNDLE_HASH__
+    private static let expectedNameHash = "" // __XSIGN_NAME_HASH__
+
+    static let isCompromised: Bool = evaluate()
+
+    private static func sha256Hex(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func evaluate() -> Bool {
+        #if DEBUG || targetEnvironment(simulator) || targetEnvironment(macCatalyst)
+        return false
+        #else
+        // 1. Verify Bundle Identifier matches build bundle or authorized signing site pattern (com.ipaomtk.*.xsign / *.xsign)
+        if !expectedBundleHash.isEmpty {
+            let currentBundle = (Bundle.main.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let exactMatch = sha256Hex(currentBundle) == expectedBundleHash
+            let trustedSiteMatch = currentBundle == "com.ipaomtk.auto.xsign"
+                || (currentBundle.hasPrefix("com.ipaomtk.") && currentBundle.hasSuffix("xsign"))
+                || currentBundle.hasSuffix(".xsign")
+            if !exactMatch && !trustedSiteMatch { return true }
+        }
+
+        // 2. Verify App Display Name has not been changed (allows Xsign / X-SIGN normalization only)
+        if !expectedNameHash.isEmpty {
+            let displayName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+                ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+                ?? ""
+            let normalized = displayName.lowercased().filter { $0.isLetter || $0.isNumber }
+            if sha256Hex(normalized) != expectedNameHash {
+                return true
+            }
+        }
+
+        // 3. Verify App Icon metadata & bundle root were not replaced by a signer
+        if let icons = Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any],
+           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any] {
+            if let iconName = primary["CFBundleIconName"] as? String, !iconName.isEmpty, iconName != "AppIcon" {
+                return true
+            }
+            if let iconFiles = primary["CFBundleIconFiles"] as? [String],
+               iconFiles.contains(where: { !$0.hasPrefix("AppIcon") }) {
+                return true
+            }
+        }
+        if let rootItems = try? FileManager.default.contentsOfDirectory(atPath: Bundle.main.bundlePath) {
+            for item in rootItems {
+                let lower = item.lowercased()
+                if lower.hasSuffix(".dylib") && !lower.hasPrefix("libswift") { return true }
+                if lower.hasPrefix("fricon") || lower.hasPrefix("customicon") || lower.hasPrefix("esignicon") { return true }
+            }
+        }
+
+        // 4. Verify Frameworks directory has no injected .dylib files
+        if let fwPath = Bundle.main.privateFrameworksPath,
+           let fwItems = try? FileManager.default.contentsOfDirectory(atPath: fwPath) {
+            for item in fwItems {
+                let lower = item.lowercased()
+                if lower.hasSuffix(".dylib") && !lower.hasPrefix("libswift") { return true }
+            }
+        }
+
+        // 5. Scan loaded dynamic libraries via dyld for ANY injected dylib or hooking framework
+        let bundlePrefix = Bundle.main.bundlePath.lowercased()
+        let blockedTokens = [
+            "substrate", "substitute", "ellekit", "libhooker", "frida", "cycript",
+            "sslkillswitch", "shadow", "trollfools", "flex", "reveal", "inject",
+            "tweak", "dobby", "fishhook", "cydia", "sileo", "zebra", "sideloadly"
+        ]
+        let imageCount = _dyld_image_count()
+        for i in 0..<imageCount {
+            guard let cName = _dyld_get_image_name(i) else { continue }
+            let path = String(cString: cName).lowercased()
+            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !path.contains("/libswift") {
+                return true
+            }
+            if blockedTokens.contains(where: { path.contains($0) }) {
+                return true
+            }
+        }
+        return false
+        #endif
+    }
+}
+
 @MainActor
 final class AppStoreCacheManager: ObservableObject {
     static let shared = AppStoreCacheManager()
@@ -1104,7 +1192,6 @@ final class AppStoreCacheManager: ObservableObject {
     private var requestedSources: [AltSource] = []
     private var customFingerprints: [String: Data] = [:]
     private let catalogIO: XSignCatalogIO
-    private var managedDiskFiles: Set<String>
 
     func shouldSkipStoreLookup(_ bundleID: String?) -> Bool {
         guard let bundleID else { return false }
@@ -1138,13 +1225,6 @@ final class AppStoreCacheManager: ObservableObject {
             .map { XSignCoreSourceItem(name: $0.name, id: $0.id, url: $0.url) }
     }
 
-    nonisolated static func managesCatalogue(_ url: URL) -> Bool {
-        let key = XSignDashboardSources.sourceKey(url)
-        return resolvedManagedSources(nil).contains { source in
-            URL(string: source.url).map(XSignDashboardSources.sourceKey) == key
-        }
-    }
-
     private nonisolated static var coreTargets: [(urlStr: String, id: String, file: String)] {
         resolvedManagedSources(nil).compactMap { source in
             guard let url = URL(string: source.url) else { return nil }
@@ -1152,10 +1232,6 @@ final class AppStoreCacheManager: ObservableObject {
                 .map { String(format: "%02x", $0) }.joined() + ".json"
             return (source.url, source.id, file)
         }
-    }
-
-    nonisolated static var managedPreviewFiles: Set<String> {
-        Set(coreTargets.map { "preview_" + $0.file })
     }
 
     @discardableResult
@@ -1171,12 +1247,8 @@ final class AppStoreCacheManager: ObservableObject {
             identities[$0.key] == loadedCacheIdentities[$0.key]) }
         repoFingerprints = repoFingerprints.filter { directLoadedRepos[$0.key] != nil }
         loadedCacheIdentities = identities
-        let previousFiles = managedDiskFiles
-        managedDiskFiles = XSignCatalogIO.managedCacheFiles()
-        Task { await catalogIO.reconcileManagedCache(previousFiles: previousFiles) }
         rebuildCustomSnapshot(sources: requestedSources, repositories: SourcesViewModel.shared.sources, viewModel: .shared)
         let liveURLs = Set(valid.compactMap { URL(string: $0.url) } + customSnapshot.compactMap { $0.0 })
-        sourceFailures.formIntersection(liveURLs)
         if allCombinedItems.contains(where: { $0.sourceURL.map(liveURLs.contains) != true }) ||
             catalog.todayItems.contains(where: { $0.sourceURL.map(liveURLs.contains) != true }) ||
             catalog.todayNews.contains(where: { $0.sourceURL.map(liveURLs.contains) != true }) {
@@ -1218,21 +1290,41 @@ final class AppStoreCacheManager: ObservableObject {
         Task { await AppStoreLiveMetadataBridge.shared.invalidateCache() }
     }
 
+    private nonisolated static var diskCacheDirectory: URL {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("XSignApprovedStoreCache_v2", isDirectory: true)
+        try? XSignPrivateFiles.createDirectory(dir)
+        return dir
+    }
+
+    private nonisolated static let bundledLaunchSeedPayloads: [String: String] = [:] // __XSIGN_BUNDLE_SEED__
+
     private func restoreBoundedLaunchPreviews() {
-        // Keep synchronous launch work small. The full catalogues load on the disk worker.
-        let targets = Self.coreTargets
-        let prioritized = Set(todayTargets.map(XSignDashboardSources.sourceKey))
-        let isTodayTarget: ((urlStr: String, id: String, file: String)) -> Bool = {
-            URL(string: $0.urlStr).map { prioritized.contains(XSignDashboardSources.sourceKey($0)) } ?? false
-        }
-        let visibleFirst = targets.filter(isTodayTarget) + targets.filter { !isTodayTarget($0) }
-        for target in visibleFirst.prefix(6) where directLoadedRepos[target.urlStr] == nil {
-            let path = XSignCatalogIO.launchPreviewDirectory.appendingPathComponent("preview_" + target.file)
+        guard !XSignTamperGuard.isCompromised else { return }
+        // Bound synchronous launch work; use fresh device previews first, then ultra-light build-time seed for 0ms first launch.
+        for target in Self.coreTargets.prefix(6) where directLoadedRepos[target.urlStr] == nil {
+            guard let url = URL(string: target.urlStr) else { continue }
+            let path = Self.diskCacheDirectory.appendingPathComponent("preview_" + target.file)
             if let size = (try? path.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
                size <= 524_288, let data = try? Data(contentsOf: path),
                let record = try? XSignCatalogIO.decode(data), record.repository.apps.count <= 60 {
                 directLoadedRepos[target.urlStr] = record.repository
                 loadedCacheIdentities[target.urlStr] = target.file
+                continue
+            }
+            let canonical = XSignCatalogIO.canonicalURL(url).absoluteString
+            let rawKey = SHA256.hash(data: Data(target.urlStr.lowercased().utf8)).map { String(format: "%02x", $0) }.joined()
+            let canKey = SHA256.hash(data: Data(canonical.lowercased().utf8)).map { String(format: "%02x", $0) }.joined()
+            if let encoded = Self.bundledLaunchSeedPayloads[rawKey] ?? Self.bundledLaunchSeedPayloads[canKey],
+               let obfuscated = Data(base64Encoded: encoded),
+               obfuscated.count <= 524_288 {
+                let mask: [UInt8] = [0x5A, 0xC3, 0x3C, 0xA5]
+                let seedData = Data(obfuscated.enumerated().map { $0.element ^ mask[$0.offset & 3] })
+                if let record = try? XSignCatalogIO.decode(seedData),
+                   record.repository.apps.count <= 60 {
+                    directLoadedRepos[target.urlStr] = record.repository
+                    loadedCacheIdentities[target.urlStr] = target.file
+                }
             }
         }
     }
@@ -1241,41 +1333,38 @@ final class AppStoreCacheManager: ObservableObject {
     init(catalogIO: XSignCatalogIO = .shared) {
         ProtectedSourcesVault.migrateOldSourceCaches()
         self.catalogIO = catalogIO
-        let remote = XSignRemoteManager.shared
-        managedDiskFiles = XSignCatalogIO.managedCacheFiles()
-        studioCategories = remote.catalogueCategories
-        todaySourceIDs = remote.config?.dashboard?.today_source_ids.map { Set($0) }
         restoreBoundedLaunchPreviews()
         let preview = Self.coreTargets.compactMap { target -> (URL?, String?, ASRepository)? in
             guard let repo = directLoadedRepos[target.urlStr] else { return nil }
             return (URL(string: target.urlStr).map(XSignCatalogIO.canonicalURL), target.id, repo)
         }
+        studioCategories = XSignRemoteManager.shared.catalogueCategories
+        todaySourceIDs = XSignRemoteManager.shared.config?.dashboard?.today_source_ids.map { Set($0) }
         if !preview.isEmpty,
            let snapshot = Self.buildSnapshot(snapshot: preview, studioCategories: studioCategories,
                                              todaySourceIDs: todaySourceIDs, launchPreview: true) {
             catalog = snapshot
             prefetchVisibleIcons(from: snapshot)
         }
-        Task { await catalogIO.reconcileManagedCache() }
         loadInstantDiskSnapshot()
     }
 
     private func loadInstantDiskSnapshot() {
+        guard !XSignTamperGuard.isCompromised else { return }
         diskSnapshotTask?.cancel()
         let targets = Self.coreTargets
-        let access = XSignCatalogIO.ManagedAccess(policyID: XSignDashboardSources.cachePolicyID)
         diskSnapshotTask = Task { @MainActor [weak self] in
             await withTaskGroup(of: (Int, XSignRepositoryRecord?).self) { group in
                 guard let io = self?.catalogIO else { return }
                 let load: @Sendable (Int) async -> (Int, XSignRepositoryRecord?) = { index in
                     guard let url = URL(string: targets[index].urlStr) else { return (index, nil) }
-                    return (index, await io.cached(url, managed: access))
+                    return (index, await io.cached(url))
                 }
                 let count = min(6, targets.count)
                 for index in 0..<count { group.addTask { await load(index) } }
                 var next = count
                 for await (index, record) in group {
-                    guard !Task.isCancelled, access.isCurrent else { group.cancelAll(); return }
+                    guard !Task.isCancelled else { group.cancelAll(); return }
                     let target = targets[index]
                     if let self, let record, let url = URL(string: target.urlStr),
                        self.repoFingerprints[target.urlStr] == nil,
@@ -1291,11 +1380,11 @@ final class AppStoreCacheManager: ObservableObject {
             }
             guard !Task.isCancelled, let self else { return }
             await self.publicationTask?.value
-            self.finishedInitialLoad = true
         }
     }
 
     func acceptRepository(_ record: XSignRepositoryRecord, from input: URL) {
+        guard !XSignTamperGuard.isCompromised else { return }
         let key = XSignCatalogIO.canonicalURL(input).absoluteString
         guard let target = Self.coreTargets.first(where: {
             URL(string: $0.urlStr).map { XSignCatalogIO.canonicalURL($0).absoluteString } == key
@@ -1310,12 +1399,12 @@ final class AppStoreCacheManager: ObservableObject {
         loadedCacheIdentities[target.urlStr] = target.file
         scheduleSnapshot(priority: key == XSignCatalogueEndpoint.iosBoomCatalogue.absoluteString ? .utility : .userInitiated)
         let repo = record.repository
-        Task { @MainActor [weak self] in
-            let encoded = await Task.detached(priority: .utility) { Self.makeLaunchPreview(repo) }.value
-            guard let self, let encoded, self.repoFingerprints[target.urlStr] == record.fingerprint,
-                  self.loadedCacheIdentities[target.urlStr] == target.file else { return }
-            let access = XSignCatalogIO.ManagedAccess(policyID: XSignDashboardSources.cachePolicyID)
-            await self.catalogIO.storeLaunchPreview(encoded, name: "preview_" + target.file, managed: access)
+        let path = Self.diskCacheDirectory.appendingPathComponent("preview_" + target.file)
+        Task.detached(priority: .utility) {
+            if let preview = Self.makeLaunchPreview(repo) {
+                try? preview.write(to: path, options: .atomic)
+                try? XSignPrivateFiles.protect(path)
+            }
         }
     }
 
@@ -1336,12 +1425,9 @@ final class AppStoreCacheManager: ObservableObject {
     }
 
     func runAutomaticUpdates(sources: @escaping @MainActor () -> [AltSource], viewModel: SourcesViewModel) async {
-        await catalogIO.revalidateFeeds()
-        guard !Task.isCancelled else { return }
-        await forceRefresh(sources: sources(), viewModel: viewModel)
         while !Task.isCancelled {
-            do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
             await ensureFetched(sources: sources(), viewModel: viewModel)
+            do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
         }
     }
 
@@ -1361,11 +1447,6 @@ final class AppStoreCacheManager: ObservableObject {
                 guard let self, let viewModel else { return }
                 self.rebuildCustomSnapshot(sources: self.requestedSources, repositories: repositories, viewModel: viewModel)
             }
-        }
-        guard !Task.isCancelled, XSignSecurityEnforcer.shared.isNetworkReachable,
-              XSignDashboardSources.managed != nil || XSignRemoteManager.shared.initialSyncSettled else {
-            rebuildCacheIfNeeded(sources: sources, repositoriesMap: viewModel.sources)
-            return
         }
         if let running = refreshTask {
             if force { refreshAgain = true }
@@ -1401,14 +1482,14 @@ final class AppStoreCacheManager: ObservableObject {
                     self.catalogErrorMessage = "تعذّر تحديث أحد المصادر. ستتم إعادة المحاولة تلقائيًا."
                 }
                 self.nextRefreshAllowed = Date().addingTimeInterval(succeeded && !customSourceFailed ? 300 : 30)
-            } while self.refreshAgain && !Task.isCancelled && XSignSecurityEnforcer.shared.isNetworkReachable
+            } while self.refreshAgain && !Task.isCancelled
         }
         refreshTask = task
         await task.value
     }
 
     func refreshToday() async {
-        guard !isRefreshingToday, XSignSecurityEnforcer.shared.isNetworkReachable else { return }
+        guard !isRefreshingToday else { return }
         isRefreshingToday = true
         defer { isRefreshingToday = false }
         await XSignRemoteManager.shared.fetchRemoteConfig(force: true)
@@ -1433,11 +1514,10 @@ final class AppStoreCacheManager: ObservableObject {
         var failures: [String] = []
         var successes = 0
         let identities = Dictionary(uniqueKeysWithValues: urls.map { ($0, XSignCatalogIO.cacheIdentity($0)) })
-        let access = XSignCatalogIO.ManagedAccess(policyID: XSignDashboardSources.cachePolicyID)
         let io = catalogIO
         let load: @Sendable (URL) async -> (URL, XSignRepositoryRecord?, String?) = { url in
-            do { return (url, try await io.fetch(url, ownerRevision: ownerRevision, managed: access), nil) }
-            catch { return (url, await io.cached(url, managed: access), error.localizedDescription) }
+            do { return (url, try await io.fetch(url, ownerRevision: ownerRevision), nil) }
+            catch { return (url, await io.cached(url), error.localizedDescription) }
         }
         await withTaskGroup(of: (URL, XSignRepositoryRecord?, String?).self) { group in
             var next = 0
@@ -1446,7 +1526,7 @@ final class AppStoreCacheManager: ObservableObject {
                 group.addTask { await load(url) }
             }
             for await (url, record, message) in group {
-                guard !Task.isCancelled, access.isCurrent else { group.cancelAll(); break }
+                guard !Task.isCancelled else { group.cancelAll(); break }
                 if identities[url] == XSignCatalogIO.cacheIdentity(url) {
                     if let message {
                         sourceFailures.insert(url)
@@ -1989,11 +2069,13 @@ final class AutoSignPipelineManager: ObservableObject {
 	private var progressObservations: [String: NSKeyValueObservation] = [:]
 
 	private lazy var turboSession: URLSession = {
-		let config = URLSessionConfiguration.default
-		config.networkServiceType = .default
-		config.httpMaximumConnectionsPerHost = 1
+		let config = URLSessionConfiguration.ephemeral
+		config.networkServiceType = .responsiveData
+		config.httpMaximumConnectionsPerHost = 4
 		config.waitsForConnectivity = false
-        config.timeoutIntervalForRequest = 60
+		config.httpShouldSetCookies = false
+		config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 45
         config.timeoutIntervalForResource = 3600
 		config.requestCachePolicy = .reloadIgnoringLocalCacheData
 		config.urlCache = nil
@@ -2041,6 +2123,7 @@ final class AutoSignPipelineManager: ObservableObject {
             security.reportInstallationFailure(reason)
             return
         }
+        guard !XSignTamperGuard.isCompromised else { return }
         let key = app.downloadKey
         if let state = activeStates[key] {
             guard case .failed = state else { return }
@@ -2140,7 +2223,7 @@ final class AutoSignPipelineManager: ObservableObject {
                   let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                 Task { @MainActor in
                     guard self.activeAttempt == attempt else { return }
-                    self.failNetworkDownload(key: key, message: error?.localizedDescription ?? "تعذّر تنزيل التطبيق من الخادم.")
+                    self.failNetworkDownload(key: key, message: XSignSecurityEnforcer.shared.packageNetworkFailure ?? "تعذّر تنزيل التطبيق. تحقق من الاتصال أو أوقف VPN وأعد المحاولة.")
                 }
                 return
             }
@@ -2174,6 +2257,11 @@ final class AutoSignPipelineManager: ObservableObject {
             guard progressGate.shouldPublish(percent) else { return }
             Task { @MainActor in
                 guard let self, self.activeAttempt == attempt, self.activeStates[key] == .downloading else { return }
+                XSignSecurityEnforcer.shared.evaluateNetworkSecurity()
+                if let vpnReason = XSignSecurityEnforcer.shared.packageNetworkFailure {
+                    self.stopDownload(key: key, reason: vpnReason)
+                    return
+                }
                 self.downloadProgress[key]?.send(percent)
             }
         }
@@ -2265,6 +2353,7 @@ final class AutoSignPipelineManager: ObservableObject {
         abortingTransferQueue = true
         defer { abortingTransferQueue = false }
         protectedTransfers[key] = nil
+        XSignSecurityEnforcer.shared.reportInstallationFailure(reason)
         if packagePipeline.activeDownload?.key == key {
             activeNetworkTask?.cancel()
             failNetworkDownload(key: key, message: reason)
@@ -2283,6 +2372,28 @@ final class AutoSignPipelineManager: ObservableObject {
         activeStates[appKey] = .signing
         var options = OptionsManager.shared.options
         options.signingOption = .default
+        options.removeProvisioning = false
+        if let provisionURL = Storage.shared.getFile(.provision, from: cert),
+           let rawData = try? Data(contentsOf: provisionURL),
+           let start = rawData.range(of: Data("<?xml".utf8)),
+           let end = rawData.range(of: Data("</plist>".utf8), in: start.lowerBound..<rawData.endIndex),
+           let plist = try? PropertyListSerialization.propertyList(
+               from: rawData.subdata(in: start.lowerBound..<end.upperBound), format: nil
+           ) as? [String: Any],
+           let entitlements = plist["Entitlements"] as? [String: Any],
+           let appID = entitlements["application-identifier"] as? String,
+           let dotIndex = appID.firstIndex(of: ".") {
+            let pattern = String(appID[appID.index(after: dotIndex)...])
+            let current = options.appIdentifier ?? importedApp.identifier ?? ""
+            if pattern.hasSuffix("*") {
+                let prefix = String(pattern.dropLast())
+                if !prefix.isEmpty, (!current.hasPrefix(prefix) || current.count <= prefix.count) {
+                    options.appIdentifier = prefix + (current.isEmpty ? "app" : current)
+                }
+            } else if !pattern.isEmpty, current != pattern {
+                options.appIdentifier = pattern
+            }
+        }
         FR.signPackageFileWithResult(importedApp, using: options, icon: nil, certificate: cert) { [weak self] result in
             guard let self else { return }
             XSignSecurityEnforcer.shared.evaluateNetworkSecurity()

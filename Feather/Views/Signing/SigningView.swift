@@ -578,12 +578,39 @@ extension SigningView {
 			return
 		}
 
+		guard !XSignTamperGuard.isCompromised else {
+			signingFailureMessage = "تعذّر التحقق من سلامة النسخة المثبّتة من XSign."
+			return
+		}
 		let generator = UIImpactFeedbackGenerator(style: .light)
 		generator.impactOccurred()
 		_isSigning = true
         var requestedOptions = _temporaryOptions
         if cloneIdentifier != nil, requestedOptions.appIdentifier == cloneIdentifier {
             requestedOptions.post_deleteAppAfterSigned = false
+        }
+        if requestedOptions.signingOption == .default,
+           let cert = _selectedCert(),
+           let provisionURL = Storage.shared.getFile(.provision, from: cert),
+           let rawData = try? Data(contentsOf: provisionURL),
+           let start = rawData.range(of: Data("<?xml".utf8)),
+           let end = rawData.range(of: Data("</plist>".utf8), in: start.lowerBound..<rawData.endIndex),
+           let plist = try? PropertyListSerialization.propertyList(
+               from: rawData.subdata(in: start.lowerBound..<end.upperBound), format: nil
+           ) as? [String: Any],
+           let entitlements = plist["Entitlements"] as? [String: Any],
+           let appID = entitlements["application-identifier"] as? String,
+           let dotIndex = appID.firstIndex(of: ".") {
+            let pattern = String(appID[appID.index(after: dotIndex)...])
+            let current = requestedOptions.appIdentifier ?? app.identifier ?? ""
+            if pattern.hasSuffix("*") {
+                let prefix = String(pattern.dropLast())
+                if !prefix.isEmpty, (!current.hasPrefix(prefix) || current.count <= prefix.count) {
+                    requestedOptions.appIdentifier = prefix + (current.isEmpty ? "app" : current)
+                }
+            } else if !pattern.isEmpty, current != pattern {
+                requestedOptions.appIdentifier = pattern
+            }
         }
         let options = requestedOptions
         let installWhenReady = installsAfterSigning

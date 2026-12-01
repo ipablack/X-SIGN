@@ -109,29 +109,7 @@ struct XSignVerifiedSelfUpdate: Sendable {
                 guard Storage.shared.isStoreLoaded else {
                     throw failure("جارٍ تحميل الشهادات لهذا الجهاز. أعد المحاولة بعد اكتمال التحميل.")
                 }
-                var selectedCandidate: CertificatePair? = nil
-                if let installed {
-                    selectedCandidate = await XSignSelfUpdateCertificate.select(installed: installed, bundleID: bundleID)
-                }
-                if selectedCandidate == nil {
-                    let storage = Storage.shared
-                    var candidates = storage.getAllCertificates()
-                    if let active = storage.activeSigningCertificate(),
-                       let idx = candidates.firstIndex(where: { $0.uuid == active.uuid }) {
-                        candidates.remove(at: idx)
-                        candidates.insert(active, at: 0)
-                    }
-                    selectedCandidate = candidates.first { cert in
-                        !cert.isDeleted && !cert.revoked &&
-                        (cert.expiration.map({ $0 > Date() }) ?? true) &&
-                        storage.getFile(.provision, from: cert) != nil &&
-                        storage.getFile(.certificate, from: cert) != nil
-                    } ?? candidates.first { cert in
-                        !cert.isDeleted &&
-                        storage.getFile(.provision, from: cert) != nil &&
-                        storage.getFile(.certificate, from: cert) != nil
-                    }
-                }
+                let selectedCandidate = await XSignSelfUpdateCertificate.select(installed: installed, bundleID: bundleID)
                 guard let selected = selectedCandidate else {
                     try Task.checkCancellation()
                     knownCertificates = Set(Storage.shared.getAllCertificates().compactMap { $0.uuid })
@@ -599,6 +577,39 @@ struct XSignUpdateHTML: UIViewRepresentable {
                 decisionHandler(.cancel);onInstall();return
             }
             decisionHandler(action.navigationType == .other && action.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
+        }
+    }
+}
+
+private extension XSignSelfUpdateCertificate {
+    @MainActor
+    static func select(installed: XSignSelfUpdateProfile?, bundleID: String) async -> CertificatePair? {
+        let storage = Storage.shared
+        var candidates = storage.getAllCertificates()
+        if let active = storage.activeSigningCertificate(),
+           let idx = candidates.firstIndex(where: { $0.uuid == active.uuid }) {
+            candidates.remove(at: idx)
+            candidates.insert(active, at: 0)
+        }
+        if let installed {
+            for cert in candidates {
+                guard !cert.isDeleted, !cert.revoked,
+                      let provision = storage.getFile(.provision, from: cert),
+                      storage.getFile(.certificate, from: cert) != nil,
+                      let profile = try? XSignSelfUpdateProfile.read(provision),
+                      profile.canReplace(installed, bundleID: bundleID) else { continue }
+                return cert
+            }
+        }
+        return candidates.first { cert in
+            !cert.isDeleted && !cert.revoked &&
+            (cert.expiration.map({ $0 > Date() }) ?? true) &&
+            storage.getFile(.provision, from: cert) != nil &&
+            storage.getFile(.certificate, from: cert) != nil
+        } ?? candidates.first { cert in
+            !cert.isDeleted &&
+            storage.getFile(.provision, from: cert) != nil &&
+            storage.getFile(.certificate, from: cert) != nil
         }
     }
 }

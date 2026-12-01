@@ -1234,6 +1234,17 @@ final class AppStoreCacheManager: ObservableObject {
         }
     }
 
+    nonisolated static var managedPreviewFiles: Set<String> {
+        Set(coreTargets.map { "preview_" + $0.file })
+    }
+
+    nonisolated static func managesCatalogue(_ url: URL) -> Bool {
+        let key = XSignCatalogIO.canonicalURL(url).absoluteString
+        return coreTargets.contains { target in
+            URL(string: target.urlStr).map { XSignCatalogIO.canonicalURL($0).absoluteString } == key
+        }
+    }
+
     @discardableResult
     func configureManagedSources(_ sources: [XSignCoreSourceItem]?, resetAdapters: Bool = false) -> Bool {
         let valid = Self.resolvedManagedSources(sources)

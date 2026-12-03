@@ -487,6 +487,78 @@ jobs:
                                         f'private nonisolated static let gatewaySecretObf = "{s_b64}" // __XSIGN_GATEWAY_SECRET__', 1)
                 ep_swift.write_text(e_text, encoding='utf-8')
                 print('Stamped obfuscated Unified Gateway credentials into XSignCatalogueEndpoint.swift.')
+        # 6. Route ALL source requests (including AppTesters, Minoa, iOSBoom, IPA SOON, external repos) through Unified Gateway /v1/feed with HMAC
+        if ep_swift.is_file():
+            e2 = ep_swift.read_text(encoding='utf-8')
+            helper_marker = '    nonisolated static func packageRequest(_ request: URLRequest) throws -> URLRequest {'
+            helper_code = '''    nonisolated static func gatewayRequest(for url: URL) -> URLRequest {
+        if let host = gatewayHost, gatewaySecretData != nil {
+            if url.host?.lowercased() == host.lowercased() {
+                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+                signGatewayRequest(&req)
+                return req
+            }
+            if url == publicCatalogue {
+                return ownerRequest(settings: false)
+            }
+            if url == soonSnapshot {
+                var parts = URLComponents()
+                parts.scheme = "https"
+                parts.host = host
+                parts.path = "/v1/file"
+                parts.queryItems = [URLQueryItem(name: "p", value: "public/sources/ipasoon.json")]
+                if let gw = parts.url {
+                    var req = URLRequest(url: gw, cachePolicy: .reloadIgnoringLocalCacheData)
+                    signGatewayRequest(&req)
+                    return req
+                }
+            }
+            if url.scheme?.lowercased() == "https" {
+                let b64 = Data(url.absoluteString.utf8)
+                    .base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+                var parts = URLComponents()
+                parts.scheme = "https"
+                parts.host = host
+                parts.path = "/v1/feed"
+                parts.queryItems = [URLQueryItem(name: "u", value: b64)]
+                if let gw = parts.url {
+                    var req = URLRequest(url: gw, cachePolicy: .reloadIgnoringLocalCacheData)
+                    signGatewayRequest(&req)
+                    return req
+                }
+            }
+        }
+        return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
+    }
+
+'''
+            if helper_marker in e2 and 'func gatewayRequest(for url: URL)' not in e2:
+                ep_swift.write_text(e2.replace(helper_marker, helper_code + helper_marker, 1), encoding='utf-8')
+                print('Added universal gatewayRequest(for:) helper to XSignCatalogueEndpoint.swift.')
+        svm_swift = Path('Feather/Views/Sources/SourcesViewModel.swift')
+        if svm_swift.is_file():
+            s_text = svm_swift.read_text(encoding='utf-8')
+            old_init = '        let initial = owner ? XSignCatalogueEndpoint.ownerRequest(settings: false)\n            : URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)'
+            new_init = '        let initial = owner ? XSignCatalogueEndpoint.ownerRequest(settings: false)\n            : XSignCatalogueEndpoint.gatewayRequest(for: url)'
+            if old_init in s_text:
+                s_text = s_text.replace(old_init, new_init, 1)
+            old_svm = '            var request = requestTemplate\n'
+            new_svm = '            var request = requestTemplate\n            XSignCatalogueEndpoint.signGatewayRequest(&request)\n'
+            if old_svm in s_text and 'XSignCatalogueEndpoint.signGatewayRequest(&request)' not in s_text:
+                s_text = s_text.replace(old_svm, new_svm, 1)
+            svm_swift.write_text(s_text, encoding='utf-8')
+            print('Patched SourcesViewModel.swift to route & HMAC-sign ALL sources through Unified Gateway.')
+        rest_swift = Path('Feather/Utilities/XSignRESTSource.swift')
+        if rest_swift.is_file():
+            r_text = rest_swift.read_text(encoding='utf-8')
+            old_rest = '            var request = URLRequest(url: next)\n'
+            new_rest = '            var request = XSignCatalogueEndpoint.gatewayRequest(for: next)\n'
+            if old_rest in r_text:
+                rest_swift.write_text(r_text.replace(old_rest, new_rest, 1), encoding='utf-8')
+                print('Patched XSignRESTSource.swift to route & HMAC-sign REST sources through Unified Gateway.')
         XSIGN_LAUNCH_SEED
     - name: Build and verify the iOS application
       shell: bash

@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 #if canImport(FoundationNetworking)
 import FoundationNetworking
 #endif
@@ -30,7 +31,60 @@ enum XSignCatalogueEndpoint {
         components.path = path
         return components.url!
     }
+    private nonisolated static let gatewayHostObf = "" // __XSIGN_GATEWAY_HOST__
+    private nonisolated static let gatewaySecretObf = "" // __XSIGN_GATEWAY_SECRET__
+
+    private nonisolated static func decodeObf(_ b64: String, mask: [UInt8]) -> String? {
+        guard !b64.isEmpty, let raw = Data(base64Encoded: b64), !raw.isEmpty else { return nil }
+        let bytes = raw.enumerated().map { $0.element ^ mask[$0.offset & 3] }
+        return String(bytes: bytes, encoding: .utf8)
+    }
+
+    private nonisolated static var gatewayHost: String? {
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+        return decodeObf(gatewayHostObf, mask: [0x4B, 0x2E, 0x81, 0xD7])
+        #else
+        return nil
+        #endif
+    }
+
+    private nonisolated static var gatewaySecretData: Data? {
+        #if os(iOS) && !targetEnvironment(simulator) && !targetEnvironment(macCatalyst)
+        guard let text = decodeObf(gatewaySecretObf, mask: [0x3D, 0x91, 0x7A, 0xE4]) else { return nil }
+        return Data(text.utf8)
+        #else
+        return nil
+        #endif
+    }
+
+    nonisolated static func signGatewayRequest(_ request: inout URLRequest, expectedSHA256: String = "") {
+        guard let url = request.url,
+              let host = gatewayHost,
+              url.host?.lowercased() == host.lowercased(),
+              (url.path.hasPrefix("/v1/") || url.path.hasPrefix("/u/ipa/")),
+              let keyData = gatewaySecretData else { return }
+        let ts = String(Int(Date().timeIntervalSince1970))
+        let nonce = (UUID().uuidString + UUID().uuidString)
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
+            .prefix(32)
+        let sha = expectedSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let message = "GET:\(url.path):\(ts):\(nonce):\(sha)"
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: SymmetricKey(data: keyData))
+        let sig = mac.map { String(format: "%02x", $0) }.joined()
+        request.setValue(ts, forHTTPHeaderField: "X-XSign-TS")
+        request.setValue(String(nonce), forHTTPHeaderField: "X-XSign-Nonce")
+        request.setValue(sha, forHTTPHeaderField: "X-XSign-SHA256")
+        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")
+    }
+
     nonisolated static func ownerRequest(settings: Bool) -> URLRequest {
+        if let host = gatewayHost, gatewaySecretData != nil {
+            let path = settings ? "/v1/config" : "/v1/repo"
+            var req = URLRequest(url: https(host: host, path: path), cachePolicy: .reloadIgnoringLocalCacheData)
+            signGatewayRequest(&req)
+            return req
+        }
         let url = settings ? publicFile(repository: "repo", path: ["xsign-config.json"]) : publicCatalogue
         return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
     }
@@ -54,7 +108,9 @@ enum XSignCatalogueEndpoint {
         guard let url = request.url, XSignManagedSource.httpsURL(url.absoluteString) != nil else {
             throw URLError(.unsupportedURL)
         }
-        return request
+        var signed = request
+        signGatewayRequest(&signed)
+        return signed
     }
 
     nonisolated static func isOriginalSoon(_ url: URL) -> Bool {

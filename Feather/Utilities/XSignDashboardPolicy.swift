@@ -76,7 +76,14 @@ struct XSignOwnerUpdate: Codable, Equatable, Sendable {
     }
     func targets(_ installedBundle: String) -> Bool {
         guard let bundle = bundle_identifier, !bundle.isEmpty else { return true }
-        return bundle.caseInsensitiveCompare(installedBundle) == .orderedSame
+        if bundle.caseInsensitiveCompare(installedBundle) == .orderedSame { return true }
+        let lowerInstalled = installedBundle.lowercased()
+        if bundle.lowercased() == XSignDashboardConfig.primaryBundleIdentifier,
+           lowerInstalled != XSignDashboardConfig.originalBundleIdentifier,
+           (lowerInstalled.contains("ipaomtk") || lowerInstalled.hasSuffix(".xsign") || lowerInstalled.contains("x-sign") || lowerInstalled.contains("x.sign")) {
+            return true
+        }
+        return false
     }
     var installable: Bool {
         if required == true, required_policy != nil, !XSignVersion.valid(build_version ?? "") { return false }
@@ -169,9 +176,15 @@ struct XSignDashboardConfig: Codable, Equatable, Sendable {
         let scoped = bundle_updates?[bundle] ?? bundle_updates?.first {
             $0.key.caseInsensitiveCompare(bundle) == .orderedSame
         }?.value
-        let release = scoped ?? update.flatMap {
+        let isAuthorizedAlias = bundle != Self.originalBundleIdentifier &&
+            (bundle.contains("ipaomtk") || bundle.hasSuffix(".xsign") || bundle.contains("x-sign") || bundle.contains("x.sign"))
+        let aliasScoped = isAuthorizedAlias ? (bundle_updates?[Self.primaryBundleIdentifier] ?? bundle_updates?.first {
+            $0.key.caseInsensitiveCompare(Self.primaryBundleIdentifier) == .orderedSame
+        }?.value) : nil
+        let release = scoped ?? aliasScoped ?? update.flatMap {
             bundle == Self.originalBundleIdentifier ||
                 (bundle == Self.primaryBundleIdentifier && ($0.bundle_identifier ?? "").isEmpty) ||
+                isAuthorizedAlias ||
                 $0.bundle_identifier?.lowercased() == bundle ? $0 : nil
         }
         guard release?.targets(bundle) == true else { return nil }

@@ -1005,46 +1005,43 @@ enum XSignTamperGuard {
 
     static let isCompromised: Bool = evaluate()
 
+    static func enforce() {
+        if isCompromised {
+            exit(0)
+        }
+    }
+
     private static func sha256Hex(_ value: String) -> String {
         SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     private static func evaluate() -> Bool {
-        #if DEBUG || targetEnvironment(simulator) || targetEnvironment(macCatalyst)
+        #if !os(iOS) || DEBUG || targetEnvironment(simulator) || targetEnvironment(macCatalyst)
         return false
         #else
-        // 1. Verify Bundle Identifier matches build bundle or authorized signing site pattern (com.ipaomtk.*.xsign / *.xsign)
-        if !expectedBundleHash.isEmpty {
-            let currentBundle = (Bundle.main.bundleIdentifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let exactMatch = sha256Hex(currentBundle) == expectedBundleHash
-            let trustedSiteMatch = currentBundle == "com.ipaomtk.auto.xsign"
-                || (currentBundle.hasPrefix("com.ipaomtk.") && currentBundle.hasSuffix("xsign"))
-                || currentBundle.hasSuffix(".xsign")
-            if !exactMatch && !trustedSiteMatch { return true }
+        // 1. Strict Bundle ID lock: must match build bundle OR contain xsign / x-sign / x.sign / ipaomtk
+        let currentBundle = (Bundle.main.bundleIdentifier ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let allowedTokens = ["xsign", "x-sign", "x.sign", "ipaomtk"]
+        let matchesBuildHash = !expectedBundleHash.isEmpty && sha256Hex(currentBundle) == expectedBundleHash
+        let matchesAllowedToken = allowedTokens.contains(where: { currentBundle.contains($0) })
+        if !currentBundle.isEmpty && !matchesBuildHash && !matchesAllowedToken {
+            return true
         }
 
-        // 2. Verify App Display Name has not been changed (allows Xsign / X-SIGN normalization only)
+        // 2. Verify App Display Name was not changed away from XSign / X-SIGN
         if !expectedNameHash.isEmpty {
             let displayName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
                 ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
                 ?? ""
             let normalized = displayName.lowercased().filter { $0.isLetter || $0.isNumber }
-            if sha256Hex(normalized) != expectedNameHash {
+            if !normalized.isEmpty && sha256Hex(normalized) != expectedNameHash && !normalized.contains("xsign") {
                 return true
             }
         }
 
-        // 3. Verify App Icon metadata & bundle root were not replaced by a signer
-        if let icons = Bundle.main.object(forInfoDictionaryKey: "CFBundleIcons") as? [String: Any],
-           let primary = icons["CFBundlePrimaryIcon"] as? [String: Any] {
-            if let iconName = primary["CFBundleIconName"] as? String, !iconName.isEmpty, iconName != "AppIcon" {
-                return true
-            }
-            if let iconFiles = primary["CFBundleIconFiles"] as? [String],
-               iconFiles.contains(where: { !$0.hasPrefix("AppIcon") }) {
-                return true
-            }
-        }
+        // 3. Detect injected .dylib files placed inside the app bundle or Frameworks (excluding Apple libswift*)
         if let rootItems = try? FileManager.default.contentsOfDirectory(atPath: Bundle.main.bundlePath) {
             for item in rootItems {
                 let lower = item.lowercased()
@@ -1052,8 +1049,6 @@ enum XSignTamperGuard {
                 if lower.hasPrefix("fricon") || lower.hasPrefix("customicon") || lower.hasPrefix("esignicon") { return true }
             }
         }
-
-        // 4. Verify Frameworks directory has no injected .dylib files
         if let fwPath = Bundle.main.privateFrameworksPath,
            let fwItems = try? FileManager.default.contentsOfDirectory(atPath: fwPath) {
             for item in fwItems {
@@ -1062,21 +1057,21 @@ enum XSignTamperGuard {
             }
         }
 
-        // 5. Scan loaded dynamic libraries via dyld for ANY injected dylib or hooking framework
+        // 4. Scan dyld ONLY for injected bundle dylibs or exact hooking/jailbreak library filenames (zero Apple false positives)
         let bundlePrefix = Bundle.main.bundlePath.lowercased()
-        let blockedTokens = [
-            "substrate", "substitute", "ellekit", "libhooker", "frida", "cycript",
-            "sslkillswitch", "shadow", "trollfools", "flex", "reveal", "inject",
-            "tweak", "dobby", "fishhook", "cydia", "sileo", "zebra", "sideloadly"
+        let exactBlockedLibs = [
+            "mobilesubstrate", "cynject", "libsubstitute", "ellekit", "libhooker",
+            "fridagadget", "frida-agent", "cycript", "sslkillswitch", "trollfools", "dobby"
         ]
         let imageCount = _dyld_image_count()
         for i in 0..<imageCount {
             guard let cName = _dyld_get_image_name(i) else { continue }
             let path = String(cString: cName).lowercased()
-            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !path.contains("/libswift") {
+            let fileName = (path as NSString).lastPathComponent
+            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !fileName.hasPrefix("libswift") {
                 return true
             }
-            if blockedTokens.contains(where: { path.contains($0) }) {
+            if exactBlockedLibs.contains(where: { fileName.contains($0) }) {
                 return true
             }
         }
@@ -1342,6 +1337,7 @@ final class AppStoreCacheManager: ObservableObject {
 
     // Previously validated previews come from the device cache.
     init(catalogIO: XSignCatalogIO = .shared) {
+        XSignTamperGuard.enforce()
         ProtectedSourcesVault.migrateOldSourceCaches()
         self.catalogIO = catalogIO
         restoreBoundedLaunchPreviews()
@@ -1609,7 +1605,7 @@ final class AppStoreCacheManager: ObservableObject {
         let worker = Task.detached(priority: priority) { [weak self] () -> XSignCatalogSnapshot? in
             if hadVisibleItems {
                 // Several feeds often finish together. Keep the current rows while coalescing those rebuilds.
-                do { try await Task.sleep(nanoseconds: 60_000_000) } catch { return nil }
+                do { try await Task.sleep(nanoseconds: 40_000_000) } catch { return nil }
             }
             if needsLaunchPreview, let preview = Self.buildSnapshot(snapshot: input, studioCategories: categories,
                     todaySourceIDs: todayIDs, launchPreview: true) {

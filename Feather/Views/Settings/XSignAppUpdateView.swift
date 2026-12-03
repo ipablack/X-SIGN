@@ -74,7 +74,7 @@ struct XSignVerifiedSelfUpdate: Sendable {
                 try checkRelease(update)
                 guard let latest=update.latest_version, let origin=update.releaseOrigin,
                       let bundleID=Bundle.main.bundleIdentifier,
-                      (update.targets(bundleID) || bundleID.lowercased() == "xsign" || bundleID.lowercased().hasSuffix(".xsign")) else {
+                      (update.targets(bundleID) || ["xsign", "x-sign", "x.sign", "ipaomtk"].contains(where: { bundleID.lowercased().contains($0) })) else {
                     throw failure("لا يوجد تحديث صالح لهذا البندل في إعدادات الناشر.")
                 }
                 if let manifest=update.manifestURL {
@@ -123,7 +123,7 @@ struct XSignVerifiedSelfUpdate: Sendable {
                 let directory=XSignPrivateFiles.workDirectory(prefix:"SelfUpdate")
                 try XSignPrivateFiles.createDirectory(directory)
                 defer { try? FileManager.default.removeItem(at:directory) }
-                let file=try await XSignUpdateFileDownload.fetch(url,to:directory.appendingPathComponent("X-SIGN.ipa"),maximum:maximumSize,progress:{ [weak self] value in
+                let file=try await XSignUpdateFileDownload.fetch(url,to:directory.appendingPathComponent("X-SIGN.ipa"),maximum:maximumSize,expectedSHA256:expected,progress:{ [weak self] value in
                     Task { @MainActor in self?.progress=value }
                 })
                 try checkRelease(update)
@@ -148,8 +148,7 @@ struct XSignVerifiedSelfUpdate: Sendable {
                 let info = try XSignOTABundleMetadata(info: dictionary)
                 let ipaIdentityMatches = info.identifier.caseInsensitiveCompare(bundleID) == .orderedSame
                     || update.targets(info.identifier)
-                    || info.identifier.lowercased() == "xsign"
-                    || info.identifier.lowercased().hasSuffix(".xsign")
+                    || ["xsign", "x-sign", "x.sign", "ipaomtk"].contains(where: { info.identifier.lowercased().contains($0) })
                 guard ipaIdentityMatches, XSignReleaseVersion.compare(info.shortVersion, latest) == 0,
                       update.targetBuild.map({ XSignReleaseVersion.compare($0, info.version) == 0 }) ?? true else {
                     throw failure("ملف التحديث لا يطابق هوية التطبيق أو الإصدار المنشور.")
@@ -256,10 +255,6 @@ struct XSignVerifiedSelfUpdate: Sendable {
     }
     private func install(package: URL, metadata: XSignOTABundleMetadata, release: XSignOwnerUpdate, transfer: UUID) async throws {
         try checkRelease(release)
-        #if !targetEnvironment(macCatalyst)
-        BackgroundAudioManager.shared.start()
-        defer { BackgroundAudioManager.shared.stop() }
-        #endif
         let primaryMode: XSignOTAInstallMode = .selected
         let fallbackMode: XSignOTAInstallMode = primaryMode == .palera ? .xsignDirect : .palera
         let runInstall: (XSignOTAInstallMode) async throws -> Void = { mode in
@@ -323,10 +318,11 @@ private final class XSignUpdateFileDownload: NSObject, URLSessionDownloadDelegat
     private var lastProgress=Date.distantPast
     private let progress:(@Sendable(Double)->Void)?
     init(destination:URL,maximum:Int64,progress:(@Sendable(Double)->Void)?) { self.destination=destination;self.maximum=maximum;self.progress=progress }
-    static func fetch(_ url: URL,to destination: URL,maximum:Int64,progress:(@Sendable(Double)->Void)?=nil) async throws -> URL {
+    static func fetch(_ url: URL,to destination: URL,maximum:Int64,expectedSHA256:String="",progress:(@Sendable(Double)->Void)?=nil) async throws -> URL {
         let delegate=XSignUpdateFileDownload(destination:destination,maximum:maximum,progress:progress)
-        let request = try XSignCatalogueEndpoint.packageRequest(
+        var request = try XSignCatalogueEndpoint.packageRequest(
             URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+        XSignUpdateAuth.applyIfNeeded(to: &request, expectedSHA256: expectedSHA256)
         let configuration=URLSessionConfiguration.ephemeral
         configuration.urlCache=nil;configuration.timeoutIntervalForRequest=30;configuration.timeoutIntervalForResource=1800
         configuration.httpShouldSetCookies = false
@@ -611,5 +607,37 @@ private extension XSignSelfUpdateCertificate {
             storage.getFile(.provision, from: cert) != nil &&
             storage.getFile(.certificate, from: cert) != nil
         }
+    }
+}
+
+private enum XSignUpdateAuth {
+    private static let obfuscatedSecret = "" // __XSIGN_UPDATE_HMAC_SEED__
+
+    private static var secretKey: Data? {
+        guard !obfuscatedSecret.isEmpty,
+              let raw = Data(base64Encoded: obfuscatedSecret),
+              !raw.isEmpty else { return nil }
+        let mask: [UInt8] = [0x3D, 0x91, 0x7A, 0xE4]
+        return Data(raw.enumerated().map { $0.element ^ mask[$0.offset & 3] })
+    }
+
+    static func applyIfNeeded(to request: inout URLRequest, expectedSHA256: String) {
+        guard let url = request.url,
+              url.path.hasPrefix("/u/"),
+              let keyData = secretKey else { return }
+        let ts = String(Int(Date().timeIntervalSince1970))
+        let nonce = (UUID().uuidString + UUID().uuidString)
+            .replacingOccurrences(of: "-", with: "")
+            .lowercased()
+            .prefix(32)
+        let sha = expectedSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let message = "GET:\(url.path):\(ts):\(nonce):\(sha)"
+        let key = SymmetricKey(data: keyData)
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(message.utf8), using: key)
+        let sig = mac.map { String(format: "%02x", $0) }.joined()
+        request.setValue(ts, forHTTPHeaderField: "X-XSign-TS")
+        request.setValue(String(nonce), forHTTPHeaderField: "X-XSign-Nonce")
+        request.setValue(sha, forHTTPHeaderField: "X-XSign-SHA256")
+        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")
     }
 }

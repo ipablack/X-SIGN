@@ -57,6 +57,41 @@ final class XSignPushNotifications: ObservableObject {
         guard !Task.isCancelled else { return }
         UIApplication.shared.registerForRemoteNotifications()
         register(endpoint: endpoint, language: language)
+        await checkLatestNotice(endpoint: endpoint, language: language)
+    }
+
+    private func checkLatestNotice(endpoint: String?, language: XSignLanguage) async {
+        guard let base = Self.service(endpoint),
+              !XSignSecurityEnforcer.shared.hasInterceptingNetwork else { return }
+        let url = base.appendingPathComponent("notice/latest")
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+        let session = XSignBoundedHTTP.session()
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await XSignBoundedHTTP.fetch(request, using: session, limit: 16_384),
+              response.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = root["id"] as? String, !id.isEmpty,
+              let messages = root["messages"] as? [String: [String: String]] else { return }
+        let storageKey = "XSign.lastDeliveredNoticeID"
+        guard UserDefaults.standard.string(forKey: storageKey) != id else { return }
+        let localized = messages[language.rawValue] ?? messages["ar"] ?? messages["en"] ?? messages.values.first
+        let title = (localized?["title"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = (localized?["body"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty || !body.isEmpty else { return }
+
+        let content = UNMutableNotificationContent()
+        content.title = title.isEmpty ? "X-SIGN" : title
+        content.body = body
+        content.sound = .default
+        content.categoryIdentifier = Self.category
+        content.userInfo = [
+            "xsign_kind": (root["kind"] as? String) ?? "link",
+            "xsign_target": (root["target"] as? String) ?? ""
+        ]
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.5, repeats: false)
+        let req = UNNotificationRequest(identifier: "xsign.notice." + id, content: content, trigger: trigger)
+        try? await UNUserNotificationCenter.current().add(req)
+        UserDefaults.standard.set(id, forKey: storageKey)
     }
 
     func receivedToken(_ data: Data) {

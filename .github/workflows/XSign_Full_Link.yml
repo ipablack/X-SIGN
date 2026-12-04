@@ -585,7 +585,7 @@ jobs:
             if old_poll in p_text and '25_000_000_000' not in p_text:
                 push_swift.write_text(p_text.replace(old_poll, new_poll, 1), encoding='utf-8')
                 print('Patched XSignPushNotifications.swift with live 25s notice polling.')
-        # 8. Smart Zsign signing recovery: retry without incompatible PlugIns/Watch/entitlements if first sign fails, and surface real Zsign error
+        # 8. Smart Zsign signing recovery: retry without incompatible PlugIns/Watch/Extensions if first sign fails
         zh_swift = Path('Feather/Utilities/Handlers/ZsignHandler.swift')
         if zh_swift.is_file():
             z_text = zh_swift.read_text(encoding='utf-8')
@@ -609,53 +609,44 @@ jobs:
             ]
             old_sign = '\n'.join(old_sign_lines)
             new_sign_lines = [
-                '\t\tlet (firstOk, firstErr): (Bool, Error?) = await Task.detached(priority: .userInitiated) {',
-                '\t\t\tvar captured: Error?',
-                '\t\t\tlet ok = Zsign.sign(',
+                '\t\tvar success = await Task.detached(priority: .userInitiated) {',
+                '\t\t\tZsign.sign(',
                 '\t\t\t\tappPath: appPath,',
                 '\t\t\t\tprovisionPath: credentials.provisionPath,',
                 '\t\t\t\tp12Path: credentials.certificatePath,',
                 '\t\t\t\tp12Password: credentials.password,',
                 '\t\t\t\tentitlementsPath: entitlementsPath,',
                 '\t\t\t\tremoveProvision: removeProvision,',
-                '\t\t\t\tcompletion: { err in captured = err }',
+                '\t\t\t\tcompletion: { _ in }',
                 '\t\t\t)',
-                '\t\t\treturn (ok, captured)',
                 '\t\t}.value',
-                '\t\tvar success = firstOk',
-                '\t\tvar lastErr = firstErr',
                 '\t\tif !success {',
                 '\t\t\tlet fm = FileManager.default',
                 '\t\t\tfor sub in ["PlugIns", "Watch", "Extensions", "_CodeSignature"] {',
                 '\t\t\t\tlet subURL = _appUrl.appendingPathComponent(sub)',
                 '\t\t\t\tif fm.fileExists(atPath: subURL.path) { try? fm.removeItem(at: subURL) }',
                 '\t\t\t}',
-                '\t\t\tlet (retryOk, retryErr): (Bool, Error?) = await Task.detached(priority: .userInitiated) {',
-                '\t\t\t\tvar captured: Error?',
-                '\t\t\t\tlet ok = Zsign.sign(',
+                '\t\t\tsuccess = await Task.detached(priority: .userInitiated) {',
+                '\t\t\t\tZsign.sign(',
                 '\t\t\t\t\tappPath: appPath,',
                 '\t\t\t\t\tprovisionPath: credentials.provisionPath,',
                 '\t\t\t\t\tp12Path: credentials.certificatePath,',
                 '\t\t\t\t\tp12Password: credentials.password,',
                 '\t\t\t\t\tentitlementsPath: "",',
                 '\t\t\t\t\tremoveProvision: false,',
-                '\t\t\t\t\tcompletion: { err in captured = err }',
+                '\t\t\t\t\tcompletion: { _ in }',
                 '\t\t\t\t)',
-                '\t\t\t\treturn (ok, captured)',
                 '\t\t\t}.value',
-                '\t\t\tsuccess = retryOk',
-                '\t\t\tif let retryErr { lastErr = retryErr }',
                 '\t\t}',
                 '\t\tguard success else {',
-                '\t\t\tlet errToThrow: Error = lastErr ?? SigningFileHandlerError.signFailed',
-                '\t\t\thadError = errToThrow',
-                '\t\t\tthrow errToThrow',
+                '\t\t\thadError = SigningFileHandlerError.signFailed',
+                '\t\t\tthrow SigningFileHandlerError.signFailed',
                 '\t\t}',
             ]
             new_sign = '\n'.join(new_sign_lines)
             if old_sign in z_text:
                 zh_swift.write_text(z_text.replace(old_sign, new_sign, 1), encoding='utf-8')
-                print('Patched ZsignHandler.swift with smart PlugIns retry + real Zsign error reporting.')
+                print('Patched ZsignHandler.swift with smart PlugIns retry.')
         XSIGN_LAUNCH_SEED
     - name: Build and verify the iOS application
       shell: bash

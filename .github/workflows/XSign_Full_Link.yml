@@ -491,50 +491,53 @@ jobs:
         if ep_swift.is_file():
             e2 = ep_swift.read_text(encoding='utf-8')
             helper_marker = '    nonisolated static func packageRequest(_ request: URLRequest) throws -> URLRequest {'
-            helper_code = '''    nonisolated static func gatewayRequest(for url: URL) -> URLRequest {
-        if let host = gatewayHost, gatewaySecretData != nil {
-            if url.host?.lowercased() == host.lowercased() {
-                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-                signGatewayRequest(&req)
-                return req
-            }
-            if url == publicCatalogue {
-                return ownerRequest(settings: false)
-            }
-            if url == soonSnapshot {
-                var parts = URLComponents()
-                parts.scheme = "https"
-                parts.host = host
-                parts.path = "/v1/file"
-                parts.queryItems = [URLQueryItem(name: "p", value: "public/sources/ipasoon.json")]
-                if let gw = parts.url {
-                    var req = URLRequest(url: gw, cachePolicy: .reloadIgnoringLocalCacheData)
-                    signGatewayRequest(&req)
-                    return req
-                }
-            }
-            if url.scheme?.lowercased() == "https" {
-                let b64 = Data(url.absoluteString.utf8)
-                    .base64EncodedString()
-                    .replacingOccurrences(of: "+", with: "-")
-                    .replacingOccurrences(of: "/", with: "_")
-                    .replacingOccurrences(of: "=", with: "")
-                var parts = URLComponents()
-                parts.scheme = "https"
-                parts.host = host
-                parts.path = "/v1/feed"
-                parts.queryItems = [URLQueryItem(name: "u", value: b64)]
-                if let gw = parts.url {
-                    var req = URLRequest(url: gw, cachePolicy: .reloadIgnoringLocalCacheData)
-                    signGatewayRequest(&req)
-                    return req
-                }
-            }
-        }
-        return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
-    }
-
-'''
+            helper_lines = [
+                '    nonisolated static func gatewayRequest(for url: URL) -> URLRequest {',
+                '        if let host = gatewayHost, gatewaySecretData != nil {',
+                '            if url.host?.lowercased() == host.lowercased() {',
+                '                var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)',
+                '                signGatewayRequest(&req)',
+                '                return req',
+                '            }',
+                '            if url == publicCatalogue {',
+                '                return ownerRequest(settings: false)',
+                '            }',
+                '            if url == soonSnapshot {',
+                '                var parts = URLComponents()',
+                '                parts.scheme = "https"',
+                '                parts.host = host',
+                '                parts.path = "/v1/file"',
+                '                parts.queryItems = [URLQueryItem(name: "p", value: "public/sources/ipasoon.json")]',
+                '                if let gw = parts.url {',
+                '                    var req = URLRequest(url: gw, cachePolicy: .reloadIgnoringLocalCacheData)',
+                '                    signGatewayRequest(&req)',
+                '                    return req',
+                '                }',
+                '            }',
+                '            if url.scheme?.lowercased() == "https" {',
+                '                let b64 = Data(url.absoluteString.utf8)',
+                '                    .base64EncodedString()',
+                '                    .replacingOccurrences(of: "+", with: "-")',
+                '                    .replacingOccurrences(of: "/", with: "_")',
+                '                    .replacingOccurrences(of: "=", with: "")',
+                '                var parts = URLComponents()',
+                '                parts.scheme = "https"',
+                '                parts.host = host',
+                '                parts.path = "/v1/feed"',
+                '                parts.queryItems = [URLQueryItem(name: "u", value: b64)]',
+                '                if let gw = parts.url {',
+                '                    var req = URLRequest(url: gw, cachePolicy: .reloadIgnoringLocalCacheData)',
+                '                    signGatewayRequest(&req)',
+                '                    return req',
+                '                }',
+                '            }',
+                '        }',
+                '        return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)',
+                '    }',
+                '',
+                '',
+            ]
+            helper_code = '\n'.join(helper_lines)
             if helper_marker in e2 and 'func gatewayRequest(for url: URL)' not in e2:
                 ep_swift.write_text(e2.replace(helper_marker, helper_code + helper_marker, 1), encoding='utf-8')
                 print('Added universal gatewayRequest(for:) helper to XSignCatalogueEndpoint.swift.')

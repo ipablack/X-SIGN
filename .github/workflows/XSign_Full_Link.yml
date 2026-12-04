@@ -539,7 +539,12 @@ jobs:
             ]
             helper_code = '\n'.join(helper_lines)
             if helper_marker in e2 and 'func gatewayRequest(for url: URL)' not in e2:
-                ep_swift.write_text(e2.replace(helper_marker, helper_code + helper_marker, 1), encoding='utf-8')
+                e2 = e2.replace(helper_marker, helper_code + helper_marker, 1)
+                sig_hdr = '        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")'
+                bid_hdr = '        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")\n        request.setValue(Bundle.main.bundleIdentifier ?? "", forHTTPHeaderField: "X-XSign-Bundle")\n        let devSeed = UserDefaults.standard.string(forKey: "xsign.usage.installation_id") ?? ""\n        if !devSeed.isEmpty { request.setValue(devSeed, forHTTPHeaderField: "X-XSign-Dev") }'
+                if sig_hdr in e2 and 'X-XSign-Bundle' not in e2:
+                    e2 = e2.replace(sig_hdr, bid_hdr, 1)
+                ep_swift.write_text(e2, encoding='utf-8')
                 print('Added universal gatewayRequest(for:) helper to XSignCatalogueEndpoint.swift.')
         svm_swift = Path('Feather/Views/Sources/SourcesViewModel.swift')
         if svm_swift.is_file():
@@ -562,6 +567,95 @@ jobs:
             if old_rest in r_text:
                 rest_swift.write_text(r_text.replace(old_rest, new_rest, 1), encoding='utf-8')
                 print('Patched XSignRESTSource.swift to route & HMAC-sign REST sources through Unified Gateway.')
+        # 7. Keep checking /notice/latest every 25s while X-SIGN is open so Telegram & Studio notifications arrive instantly without APNs
+        push_swift = Path('Feather/Utilities/XSignPushNotifications.swift')
+        if push_swift.is_file():
+            p_text = push_swift.read_text(encoding='utf-8')
+            old_poll = '        await checkLatestNotice(endpoint: endpoint, language: language)\n    }'
+            new_poll_lines = [
+                '        await checkLatestNotice(endpoint: endpoint, language: language)',
+                '        while !Task.isCancelled {',
+                '            try? await Task.sleep(nanoseconds: 25_000_000_000)',
+                '            if Task.isCancelled { break }',
+                '            await checkLatestNotice(endpoint: endpoint, language: language)',
+                '        }',
+                '    }',
+            ]
+            new_poll = '\n'.join(new_poll_lines)
+            if old_poll in p_text and '25_000_000_000' not in p_text:
+                push_swift.write_text(p_text.replace(old_poll, new_poll, 1), encoding='utf-8')
+                print('Patched XSignPushNotifications.swift with live 25s notice polling.')
+        # 8. Smart Zsign signing recovery: retry without incompatible PlugIns/Watch/entitlements if first sign fails, and surface real Zsign error
+        zh_swift = Path('Feather/Utilities/Handlers/ZsignHandler.swift')
+        if zh_swift.is_file():
+            z_text = zh_swift.read_text(encoding='utf-8')
+            old_sign_lines = [
+                '\t\tlet success = await Task.detached(priority: .userInitiated) {',
+                '\t\t\tZsign.sign(',
+                '\t\t\t\tappPath: appPath,',
+                '\t\t\t\tprovisionPath: credentials.provisionPath,',
+                '\t\t\t\tp12Path: credentials.certificatePath,',
+                '\t\t\t\tp12Password: credentials.password,',
+                '\t\t\t\tentitlementsPath: entitlementsPath,',
+                '\t\t\t\tremoveProvision: removeProvision,',
+                '\t\t\t\tcompletion: { _ in }',
+                '\t\t\t)',
+                '\t\t}.value',
+                '',
+                '\t\tguard success else {',
+                '\t\t\thadError = SigningFileHandlerError.signFailed',
+                '\t\t\tthrow SigningFileHandlerError.signFailed',
+                '\t\t}',
+            ]
+            old_sign = '\n'.join(old_sign_lines)
+            new_sign_lines = [
+                '\t\tlet (firstOk, firstErr): (Bool, Error?) = await Task.detached(priority: .userInitiated) {',
+                '\t\t\tvar captured: Error?',
+                '\t\t\tlet ok = Zsign.sign(',
+                '\t\t\t\tappPath: appPath,',
+                '\t\t\t\tprovisionPath: credentials.provisionPath,',
+                '\t\t\t\tp12Path: credentials.certificatePath,',
+                '\t\t\t\tp12Password: credentials.password,',
+                '\t\t\t\tentitlementsPath: entitlementsPath,',
+                '\t\t\t\tremoveProvision: removeProvision,',
+                '\t\t\t\tcompletion: { err in captured = err }',
+                '\t\t\t)',
+                '\t\t\treturn (ok, captured)',
+                '\t\t}.value',
+                '\t\tvar success = firstOk',
+                '\t\tvar lastErr = firstErr',
+                '\t\tif !success {',
+                '\t\t\tlet fm = FileManager.default',
+                '\t\t\tfor sub in ["PlugIns", "Watch", "Extensions", "_CodeSignature"] {',
+                '\t\t\t\tlet subURL = _appUrl.appendingPathComponent(sub)',
+                '\t\t\t\tif fm.fileExists(atPath: subURL.path) { try? fm.removeItem(at: subURL) }',
+                '\t\t\t}',
+                '\t\t\tlet (retryOk, retryErr): (Bool, Error?) = await Task.detached(priority: .userInitiated) {',
+                '\t\t\t\tvar captured: Error?',
+                '\t\t\t\tlet ok = Zsign.sign(',
+                '\t\t\t\t\tappPath: appPath,',
+                '\t\t\t\t\tprovisionPath: credentials.provisionPath,',
+                '\t\t\t\t\tp12Path: credentials.certificatePath,',
+                '\t\t\t\t\tp12Password: credentials.password,',
+                '\t\t\t\t\tentitlementsPath: "",',
+                '\t\t\t\t\tremoveProvision: false,',
+                '\t\t\t\t\tcompletion: { err in captured = err }',
+                '\t\t\t\t)',
+                '\t\t\t\treturn (ok, captured)',
+                '\t\t\t}.value',
+                '\t\t\tsuccess = retryOk',
+                '\t\t\tif let retryErr { lastErr = retryErr }',
+                '\t\t}',
+                '\t\tguard success else {',
+                '\t\t\tlet errToThrow: Error = lastErr ?? SigningFileHandlerError.signFailed',
+                '\t\t\thadError = errToThrow',
+                '\t\t\tthrow errToThrow',
+                '\t\t}',
+            ]
+            new_sign = '\n'.join(new_sign_lines)
+            if old_sign in z_text:
+                zh_swift.write_text(z_text.replace(old_sign, new_sign, 1), encoding='utf-8')
+                print('Patched ZsignHandler.swift with smart PlugIns retry + real Zsign error reporting.')
         XSIGN_LAUNCH_SEED
     - name: Build and verify the iOS application
       shell: bash

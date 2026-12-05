@@ -647,6 +647,389 @@ jobs:
             if old_sign in z_text:
                 zh_swift.write_text(z_text.replace(old_sign, new_sign, 1), encoding='utf-8')
                 print('Patched ZsignHandler.swift with smart PlugIns retry.')
+        # 9. Soon Store / Plus-grade Anti-Proxy & Anti-Sniffing on all remaining URLSessionConfiguration instances
+        proxy_targets = [
+            (
+                Path('Feather/Views/Sources/SourcesViewModel.swift'),
+                '            let config = URLSessionConfiguration.ephemeral',
+                '            let config = URLSessionConfiguration.ephemeral\n            config.httpShouldSetCookies = false\n            config.connectionProxyDictionary = [:]\n            config.requestCachePolicy = .reloadIgnoringLocalCacheData',
+            ),
+            (
+                Path('Feather/Backend/Observable/DownloadManager.swift'),
+                '\t\tlet configuration = URLSessionConfiguration.ephemeral',
+                '\t\tlet configuration = URLSessionConfiguration.ephemeral\n\t\tconfiguration.httpShouldSetCookies = false\n\t\tconfiguration.connectionProxyDictionary = [:]\n\t\tconfiguration.requestCachePolicy = .reloadIgnoringLocalCacheData\n\t\tconfiguration.httpMaximumConnectionsPerHost = 8\n\t\tconfiguration.networkServiceType = .responsiveData',
+            ),
+            (
+                Path('Feather/Utilities/XSignIPAProvider.swift'),
+                '            let config = URLSessionConfiguration.ephemeral',
+                '            let config = URLSessionConfiguration.ephemeral\n            config.httpShouldSetCookies = false\n            config.connectionProxyDictionary = [:]\n            config.requestCachePolicy = .reloadIgnoringLocalCacheData',
+            ),
+            (
+                Path('Feather/Views/Signing/SigningTweaksView.swift'),
+                '        let config = URLSessionConfiguration.ephemeral',
+                '        let config = URLSessionConfiguration.ephemeral\n        config.connectionProxyDictionary = [:]\n        config.requestCachePolicy = .reloadIgnoringLocalCacheData',
+            ),
+        ]
+        for p_file, p_old, p_new in proxy_targets:
+            if p_file.exists():
+                p_text = p_file.read_text(encoding='utf-8')
+                if 'connectionProxyDictionary' not in p_text and p_old in p_text:
+                    p_file.write_text(p_text.replace(p_old, p_new, 1), encoding='utf-8')
+                    print('Hardened anti-proxy session in ' + str(p_file))
+        # 10. Turbo IPA Import & Signing Speedups (MiniZip default, 1MB buffer, dir cache, single-syscall createFile, async cleanup, remove redundant double policy checks)
+        ext_swift = Path('Feather/Utilities/XSignIPAExtractor.swift')
+        if ext_swift.exists():
+            e_text = ext_swift.read_text(encoding='utf-8')
+            old_sel = '            return choices.contains(value ?? .zipFoundation) ? (value ?? .zipFoundation) : .zipFoundation'
+            new_sel = '            let fallback: Self = choices.contains(.minizip) ? .minizip : .zipFoundation\n            return choices.contains(value ?? fallback) ? (value ?? fallback) : fallback'
+            if old_sel in e_text:
+                e_text = e_text.replace(old_sel, new_sel, 1)
+            e_text = e_text.replace('        private let reader: ZsignZipReader', '        private let reader: ZsignZipReader\n        private var buffer = Data(count: 1_048_576)', 1)
+            e_text = e_text.replace('            var buffer = Data(count: 262_144)\n', '', 1)
+            old_loop_start = '        var done: UInt64 = 0\n        do {\n            for (entry, parts) in items {'
+            new_loop_start = '        var done: UInt64 = 0\n        var createdDirs = Set<String>()\n        do {\n            for (entry, parts) in items {'
+            if old_loop_start in e_text:
+                e_text = e_text.replace(old_loop_start, new_loop_start, 1)
+            old_dir_file = '\n'.join([
+                '                if entry.type == .directory {',
+                '                    try fm.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])',
+                '                    continue',
+                '                }',
+                '                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true,',
+                '                                       attributes: [.posixPermissions: 0o700])',
+                '                guard !fm.fileExists(atPath: target.path), fm.createFile(atPath: target.path, contents: nil,',
+                '                                                                       attributes: [.posixPermissions: 0o600]) else {',
+                '                    throw InvalidArchive.unsafePath',
+                '                }',
+            ])
+            new_dir_file = '\n'.join([
+                '                if entry.type == .directory {',
+                '                    if createdDirs.insert(target.path).inserted {',
+                '                        try fm.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])',
+                '                    }',
+                '                    continue',
+                '                }',
+                '                let parentDir = target.deletingLastPathComponent()',
+                '                if createdDirs.insert(parentDir.path).inserted {',
+                '                    try fm.createDirectory(at: parentDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])',
+                '                }',
+                '                let sourceMode = (entry.fileAttributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o644',
+                '                let finalMode = sourceMode & 0o111 == 0 ? 0o644 : 0o755',
+                '                #if os(iOS) || targetEnvironment(macCatalyst)',
+                '                let fileAttrs: [FileAttributeKey: Any] = [.posixPermissions: finalMode, .protectionKey: FileProtectionType.complete]',
+                '                #else',
+                '                let fileAttrs: [FileAttributeKey: Any] = [.posixPermissions: finalMode]',
+                '                #endif',
+                '                guard !fm.fileExists(atPath: target.path), fm.createFile(atPath: target.path, contents: nil, attributes: fileAttrs) else {',
+                '                    throw InvalidArchive.unsafePath',
+                '                }',
+            ])
+            old_post_attrs = '\n'.join([
+                '                let sourceMode = (entry.fileAttributes[.posixPermissions] as? NSNumber)?.intValue ?? 0o644',
+                '                try fm.setAttributes([.posixPermissions: sourceMode & 0o111 == 0 ? 0o644 : 0o755], ofItemAtPath: target.path)',
+                '                #if os(iOS) || targetEnvironment(macCatalyst)',
+                '                try fm.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: target.path)',
+                '                #endif',
+            ])
+            if old_dir_file in e_text and old_post_attrs in e_text:
+                e_text = e_text.replace(old_dir_file, new_dir_file, 1).replace(old_post_attrs, '', 1)
+                ext_swift.write_text(e_text, encoding='utf-8')
+                print('Accelerated XSignIPAExtractor.swift (MiniZip default + 1MB buffer + dir cache + atomic createFile).')
+
+        av_swift = Path('Feather/Views/Settings/Archive & Compression/ArchiveView.swift')
+        if av_swift.exists():
+            av_text = av_swift.read_text(encoding='utf-8')
+            if 'XSignIPAExtractor.Engine.zipFoundation.rawValue' in av_text:
+                av_swift.write_text(av_text.replace('XSignIPAExtractor.Engine.zipFoundation.rawValue', 'XSignIPAExtractor.Engine.minizip.rawValue', 1), encoding='utf-8')
+                print('Set MiniZip as default engine in ArchiveView.swift.')
+
+        af_swift = Path('Feather/Utilities/Handlers/AppFileHandler.swift')
+        if af_swift.exists():
+            af_text = af_swift.read_text(encoding='utf-8')
+            old_af = '\t\ttry? _fileManager.removeItem(at: _uniqueWorkDir)'
+            new_af = '\t\tlet cleanupDir = _uniqueWorkDir\n\t\tTask.detached(priority: .utility) { try? FileManager.default.removeItem(at: cleanupDir) }'
+            if old_af in af_text:
+                af_swift.write_text(af_text.replace(old_af, new_af, 1), encoding='utf-8')
+                print('Made AppFileHandler.swift cleanup asynchronous.')
+
+        sh_swift = Path('Feather/Utilities/Handlers/SigningHandler.swift')
+        if sh_swift.exists():
+            sh_text = sh_swift.read_text(encoding='utf-8')
+            sh_text = sh_text.replace('\t\ttry await checkPolicy()\n', '', 1)
+            sh_text = sh_text.replace('        try await checkPolicy()\n', '', 1)
+            old_sh = '\t\ttry? _fileManager.removeItem(at: _uniqueWorkDir)'
+            new_sh = '\t\tlet cleanupDir = _uniqueWorkDir\n\t\tTask.detached(priority: .utility) { try? FileManager.default.removeItem(at: cleanupDir) }'
+            if old_sh in sh_text:
+                sh_text = sh_text.replace(old_sh, new_sh, 1)
+            sh_swift.write_text(sh_text, encoding='utf-8')
+            print('Accelerated SigningHandler.swift (removed redundant policy checks + async cleanup).')
+
+        ah_swift = Path('Feather/Utilities/Handlers/ArchiveHandler.swift')
+        if ah_swift.exists():
+            ah_text = ah_swift.read_text(encoding='utf-8')
+            old_ah = '    func clean() { try? FileManager.default.removeItem(at: work) }'
+            new_ah = '    func clean() { let dir = work; Task.detached(priority: .utility) { try? FileManager.default.removeItem(at: dir) } }'
+            if old_ah in ah_text:
+                ah_swift.write_text(ah_text.replace(old_ah, new_ah, 1), encoding='utf-8')
+                print('Made ArchiveHandler.swift cleanup asynchronous.')
+        # 11. Extreme Hardware & Multi-Core Speedups (C++17 parallel GenerateCodeResources, Apple CommonCrypto HW SHA, -O3 ZsignC/MiniZip, parallel arm64e fixup)
+        # 11a. Zsign/Package.swift: enable -O3 on C and C++ targets (ZsignC + MiniZip)
+        zpkg = Path('Zsign/Package.swift')
+        if zpkg.exists():
+            zp = zpkg.read_text(encoding='utf-8')
+            old_cxx = '.unsafeFlags(["-std=c++17"])'
+            new_cxx = '.unsafeFlags(["-std=c++17", "-O3"])'
+            if old_cxx in zp:
+                zp = zp.replace(old_cxx, new_cxx, 1)
+            old_pub = 'publicHeadersPath: "src/include",'
+            new_pub = 'publicHeadersPath: "src/include",\n\t\t\tcSettings: [\n\t\t\t\t.unsafeFlags(["-O3"])\n\t\t\t],'
+            if old_pub in zp and 'cSettings:' not in zp:
+                zp = zp.replace(old_pub, new_pub, 1)
+            zpkg.write_text(zp, encoding='utf-8')
+            print('Enabled -O3 optimization in Zsign/Package.swift.')
+
+        # 11b. Zsign/src/common/sha.cpp: Apple Silicon hardware-accelerated CommonCrypto SHA1/SHA256
+        sha_cpp = Path('Zsign/src/common/sha.cpp')
+        if sha_cpp.exists():
+            sc = sha_cpp.read_text(encoding='utf-8')
+            old_inc = '#include <openssl/sha.h>'
+            new_inc = '#include <openssl/sha.h>\n#ifdef __APPLE__\n#include <CommonCrypto/CommonDigest.h>\n#endif'
+            old_sha1 = '\n'.join([
+                'bool ZSHA::SHA1(uint8_t* data, size_t size, string& strOutput)',
+                '{',
+                '\tstrOutput.clear();',
+                '\tuint8_t hash[20];',
+                '\t::SHA1(data, size, hash);',
+                '\tstrOutput.append((const char*)hash, 20);',
+                '\treturn true;',
+                '}',
+            ])
+            new_sha1 = '\n'.join([
+                'bool ZSHA::SHA1(uint8_t* data, size_t size, string& strOutput)',
+                '{',
+                '\tstrOutput.clear();',
+                '\tuint8_t hash[20];',
+                '#ifdef __APPLE__',
+                '\tif (size <= 0xFFFFFFFFu) {',
+                '\t\tCC_SHA1(data, (CC_LONG)size, hash);',
+                '\t} else {',
+                '\t\tCC_SHA1_CTX ctx;',
+                '\t\tCC_SHA1_Init(&ctx);',
+                '\t\tsize_t off = 0;',
+                '\t\twhile (off < size) {',
+                '\t\t\tCC_LONG chunk = (CC_LONG)((size - off) > 0x40000000u ? 0x40000000u : (size - off));',
+                '\t\t\tCC_SHA1_Update(&ctx, data + off, chunk);',
+                '\t\t\toff += chunk;',
+                '\t\t}',
+                '\t\tCC_SHA1_Final(hash, &ctx);',
+                '\t}',
+                '#else',
+                '\t::SHA1(data, size, hash);',
+                '#endif',
+                '\tstrOutput.append((const char*)hash, 20);',
+                '\treturn true;',
+                '}',
+            ])
+            old_sha256 = '\n'.join([
+                'bool ZSHA::SHA256(uint8_t* data, size_t size, string& strOutput)',
+                '{',
+                '\tstrOutput.clear();',
+                '\tuint8_t hash[32];',
+                '\t::SHA256(data, size, hash);',
+                '\tstrOutput.append((const char*)hash, 32);',
+                '\treturn true;',
+                '}',
+            ])
+            new_sha256 = '\n'.join([
+                'bool ZSHA::SHA256(uint8_t* data, size_t size, string& strOutput)',
+                '{',
+                '\tstrOutput.clear();',
+                '\tuint8_t hash[32];',
+                '#ifdef __APPLE__',
+                '\tif (size <= 0xFFFFFFFFu) {',
+                '\t\tCC_SHA256(data, (CC_LONG)size, hash);',
+                '\t} else {',
+                '\t\tCC_SHA256_CTX ctx;',
+                '\t\tCC_SHA256_Init(&ctx);',
+                '\t\tsize_t off = 0;',
+                '\t\twhile (off < size) {',
+                '\t\t\tCC_LONG chunk = (CC_LONG)((size - off) > 0x40000000u ? 0x40000000u : (size - off));',
+                '\t\t\tCC_SHA256_Update(&ctx, data + off, chunk);',
+                '\t\t\toff += chunk;',
+                '\t\t}',
+                '\t\tCC_SHA256_Final(hash, &ctx);',
+                '\t}',
+                '#else',
+                '\t::SHA256(data, size, hash);',
+                '#endif',
+                '\tstrOutput.append((const char*)hash, 32);',
+                '\treturn true;',
+                '}',
+            ])
+            if old_inc in sc and old_sha1 in sc and old_sha256 in sc:
+                sc = sc.replace(old_inc, new_inc, 1).replace(old_sha1, new_sha1, 1).replace(old_sha256, new_sha256, 1)
+                sha_cpp.write_text(sc, encoding='utf-8')
+                print('Enabled Apple Silicon CommonCrypto HW SHA1/SHA256 in Zsign/src/common/sha.cpp.')
+
+        # 11c. Zsign/src/bundle.cpp: Multi-core parallel GenerateCodeResources hashing across all CPU cores
+        bundle_cpp = Path('Zsign/src/bundle.cpp')
+        if bundle_cpp.exists():
+            bc = bundle_cpp.read_text(encoding='utf-8')
+            if '#include <thread>' not in bc:
+                bc = '#include <thread>\n#include <atomic>\n#include <algorithm>\n' + bc
+            old_gen_loop = '\n'.join([
+                '\tfor (string strKey : setFiles) {',
+                '\t\tif (m_bRemoveProvision && strKey == "embedded.mobileprovision") {',
+                '\t\t\tstring strProvFile = strFolder + "/embedded.mobileprovision";',
+                '\t\t\tremove(strProvFile.c_str());',
+                '\t\t\tZLog::Print(">>> Removed embedded.mobileprovision\\n");',
+                '\t\t\tcontinue;',
+                '\t\t}',
+                '',
+                '\t\tstring strFile = strFolder + "/" + strKey;',
+                '\t\tstring strSHA1Base64;',
+                '\t\tstring strSHA256Base64;',
+                '\t\tZSHA::SHABase64File(strFile.c_str(), strSHA1Base64, strSHA256Base64);',
+            ])
+            new_gen_loop = '\n'.join([
+                '\tvector<string> vecFiles;',
+                '\tvecFiles.reserve(setFiles.size());',
+                '\tfor (const string& strKey : setFiles) {',
+                '\t\tif (m_bRemoveProvision && strKey == "embedded.mobileprovision") {',
+                '\t\t\tstring strProvFile = strFolder + "/embedded.mobileprovision";',
+                '\t\t\tremove(strProvFile.c_str());',
+                '\t\t\tZLog::Print(">>> Removed embedded.mobileprovision\\n");',
+                '\t\t\tcontinue;',
+                '\t\t}',
+                '\t\tvecFiles.push_back(strKey);',
+                '\t}',
+                '\tconst size_t totalFiles = vecFiles.size();',
+                '\tvector<string> vecSHA1(totalFiles);',
+                '\tvector<string> vecSHA256(totalFiles);',
+                '\tif (totalFiles >= 32) {',
+                '\t\tunsigned int hw = std::thread::hardware_concurrency();',
+                '\t\tunsigned int numThreads = std::min<unsigned int>(std::max<unsigned int>(2u, hw ? hw : 4u), 6u);',
+                '\t\tstd::atomic<size_t> nextIdx{0};',
+                '\t\tvector<std::thread> workers;',
+                '\t\tworkers.reserve(numThreads);',
+                '\t\tfor (unsigned int t = 0; t < numThreads; t++) {',
+                '\t\t\tworkers.emplace_back([&]() {',
+                '\t\t\t\twhile (true) {',
+                '\t\t\t\t\tsize_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);',
+                '\t\t\t\t\tif (idx >= totalFiles) break;',
+                '\t\t\t\t\tstring strFile = strFolder + "/" + vecFiles[idx];',
+                '\t\t\t\t\tZSHA::SHABase64File(strFile.c_str(), vecSHA1[idx], vecSHA256[idx]);',
+                '\t\t\t\t}',
+                '\t\t\t});',
+                '\t\t}',
+                '\t\tfor (auto& w : workers) { w.join(); }',
+                '\t} else {',
+                '\t\tfor (size_t idx = 0; idx < totalFiles; idx++) {',
+                '\t\t\tstring strFile = strFolder + "/" + vecFiles[idx];',
+                '\t\t\tZSHA::SHABase64File(strFile.c_str(), vecSHA1[idx], vecSHA256[idx]);',
+                '\t\t}',
+                '\t}',
+                '\tfor (size_t idx = 0; idx < totalFiles; idx++) {',
+                '\t\tstring strKey = vecFiles[idx];',
+                '\t\tconst string& strSHA1Base64 = vecSHA1[idx];',
+                '\t\tconst string& strSHA256Base64 = vecSHA256[idx];',
+            ])
+            if old_gen_loop in bc:
+                bc = bc.replace(old_gen_loop, new_gen_loop, 1)
+                bundle_cpp.write_text(bc, encoding='utf-8')
+                print('Enabled multi-core C++17 parallel GenerateCodeResources in Zsign/src/bundle.cpp.')
+
+        # 11d. SigningHandler.swift: multi-core parallel arm64e slice fixup across all frameworks/dylibs
+        sh_swift2 = Path('Feather/Utilities/Handlers/SigningHandler.swift')
+        if sh_swift2.exists():
+            sh2 = sh_swift2.read_text(encoding='utf-8')
+            old_fixup = '\n'.join([
+                '    private func _fixupArm64eSlices(for machoFiles: [URL]) {',
+                '\t\t',
+                '\t\tfor fileURL in machoFiles {',
+                '\t\t\tswitch fileURL.pathExtension {',
+                '\t\t\tcase "dylib":',
+                '\t\t\t\tLCPatchMachOFixupARM64eSlice(fileURL.path)',
+                '\t\t\tcase "framework":',
+                '\t\t\t\tif',
+                '\t\t\t\t\tlet bundle = Bundle(url: fileURL),',
+                '\t\t\t\t\tlet execURL = bundle.executableURL',
+                '\t\t\t\t{',
+                '\t\t\t\t\tLCPatchMachOFixupARM64eSlice(execURL.path)',
+                '\t\t\t\t}',
+                '\t\t\tdefault:',
+                '\t\t\t\tcontinue',
+                '\t\t\t}',
+                '\t\t}',
+                '\t}',
+            ])
+            new_fixup = '\n'.join([
+                '    private func _fixupArm64eSlices(for machoFiles: [URL]) {',
+                '\t\tguard !machoFiles.isEmpty else { return }',
+                '\t\tDispatchQueue.concurrentPerform(iterations: machoFiles.count) { idx in',
+                '\t\t\tlet fileURL = machoFiles[idx]',
+                '\t\t\tswitch fileURL.pathExtension {',
+                '\t\t\tcase "dylib":',
+                '\t\t\t\tLCPatchMachOFixupARM64eSlice(fileURL.path)',
+                '\t\t\tcase "framework":',
+                '\t\t\t\tif let bundle = Bundle(url: fileURL), let execURL = bundle.executableURL {',
+                '\t\t\t\t\tLCPatchMachOFixupARM64eSlice(execURL.path)',
+                '\t\t\t\t}',
+                '\t\t\tdefault:',
+                '\t\t\t\tbreak',
+                '\t\t\t}',
+                '\t\t}',
+                '\t}',
+            ])
+            if old_fixup in sh2:
+                sh_swift2.write_text(sh2.replace(old_fixup, new_fixup, 1), encoding='utf-8')
+                print('Enabled multi-core parallel _fixupArm64eSlices in SigningHandler.swift.')
+        # 12. Instant Store Loading: fetch ALL sources in parallel (batchSize=6) + 8 parallel HTTP connections + responsiveData
+        svm_turbo = Path('Feather/Views/Sources/SourcesViewModel.swift')
+        if svm_turbo.exists():
+            st = svm_turbo.read_text(encoding='utf-8')
+            st = st.replace('batchSize: Int = 1', 'batchSize: Int = 6', 1)
+            st = st.replace('let count = min(max(1, batchSize), candidates.count)', 'let count = min(max(6, batchSize), candidates.count)', 1)
+            st = st.replace('config.httpMaximumConnectionsPerHost = 2', 'config.httpMaximumConnectionsPerHost = 8\n            config.networkServiceType = .responsiveData', 1)
+            svm_turbo.write_text(st, encoding='utf-8')
+            print('Accelerated SourcesViewModel.swift (parallel batchSize=6 + 8 HTTP connections + responsiveData).')
+        # 13. Smooth 120Hz Spring Animations & Haptic Feedback inside X-Sign (TabbarView + LibraryView)
+        tb_swift = Path('Feather/Views/TabView/Bars/TabbarView.swift')
+        if tb_swift.exists():
+            tb = tb_swift.read_text(encoding='utf-8')
+            if 'import UIKit' not in tb:
+                tb = tb.replace('import SwiftUI', 'import SwiftUI\nimport UIKit', 1)
+            old_tb = '        .onReceive(remote.$config'
+            new_tb = '\n'.join([
+                '        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: selectedTab)',
+                '        .onChange(of: selectedTab) { _ in',
+                '            UIImpactFeedbackGenerator(style: .light).impactOccurred()',
+                '        }',
+                '        .onReceive(remote.$config',
+            ])
+            if old_tb in tb and 'UIImpactFeedbackGenerator' not in tb:
+                tb_swift.write_text(tb.replace(old_tb, new_tb, 1), encoding='utf-8')
+                print('Added 120Hz spring animation & haptics to TabbarView.swift.')
+
+        lv_swift = Path('Feather/Views/Library/LibraryView.swift')
+        if lv_swift.exists():
+            lv = lv_swift.read_text(encoding='utf-8')
+            old_picker = '\t\t\t\t\t.pickerStyle(.segmented)'
+            new_picker = '\n'.join([
+                '\t\t\t\t\t.pickerStyle(.segmented)',
+                '\t\t\t\t\t.animation(.spring(response: 0.32, dampingFraction: 0.84), value: _selectedScope)',
+                '\t\t\t\t\t.onChange(of: _selectedScope) { _ in',
+                '\t\t\t\t\t\tUISelectionFeedbackGenerator().selectionChanged()',
+                '\t\t\t\t\t}',
+            ])
+            if old_picker in lv and 'UISelectionFeedbackGenerator' not in lv:
+                lv = lv.replace(old_picker, new_picker, 1)
+            old_sign_tap = '\t\t\t\t\t\t\t\t\tButton {\n\t\t\t\t\t\t\t\t\t\t_ultraFastSign(app: app)'
+            new_sign_tap = '\t\t\t\t\t\t\t\t\tButton {\n\t\t\t\t\t\t\t\t\t\tUIImpactFeedbackGenerator(style: .medium).impactOccurred()\n\t\t\t\t\t\t\t\t\t\t_ultraFastSign(app: app)'
+            if old_sign_tap in lv and 'UIImpactFeedbackGenerator(style: .medium)' not in lv:
+                lv = lv.replace(old_sign_tap, new_sign_tap, 1)
+            lv_swift.write_text(lv, encoding='utf-8')
+            print('Added 120Hz spring transitions & haptics to LibraryView.swift.')
         XSIGN_LAUNCH_SEED
     - name: Build and verify the iOS application
       shell: bash

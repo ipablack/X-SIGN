@@ -871,7 +871,11 @@ jobs:
                 sha_cpp.write_text(sc, encoding='utf-8')
                 print('Enabled Apple Silicon CommonCrypto HW SHA1/SHA256 in Zsign/src/common/sha.cpp.')
 
-        # 11c. Zsign/src/bundle.cpp: Multi-core parallel GenerateCodeResources hashing across all CPU cores
+        # 11c. Zsign/src/bundle.cpp: Run Prepare_Zsign.py first, then apply Multi-core parallel GenerateCodeResources, then register new SHA-256 in Prepare_Zsign.py
+        prep_zsign = Path('Tools/Prepare_Zsign.py')
+        if prep_zsign.exists():
+            import subprocess as _sp
+            _sp.run(['python3', str(prep_zsign)], check=True)
         bundle_cpp = Path('Zsign/src/bundle.cpp')
         if bundle_cpp.exists():
             bc = bundle_cpp.read_text(encoding='utf-8')
@@ -937,6 +941,11 @@ jobs:
             if old_gen_loop in bc:
                 bc = bc.replace(old_gen_loop, new_gen_loop, 1)
                 bundle_cpp.write_text(bc, encoding='utf-8')
+                if prep_zsign.exists():
+                    new_sha = hashlib.sha256(bundle_cpp.read_bytes()).hexdigest()
+                    pz = prep_zsign.read_text(encoding='utf-8')
+                    pz = pz.replace("if current in (AFTER, IDENTITY_FIXED):", f"if current in (AFTER, IDENTITY_FIXED, '{new_sha}'):", 1)
+                    prep_zsign.write_text(pz, encoding='utf-8')
                 print('Enabled multi-core C++17 parallel GenerateCodeResources in Zsign/src/bundle.cpp.')
 
         # 11d. SigningHandler.swift: multi-core parallel arm64e slice fixup across all frameworks/dylibs

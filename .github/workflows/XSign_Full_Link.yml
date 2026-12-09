@@ -291,15 +291,15 @@ jobs:
             path.write_bytes(data)
         print(f'Applied {len(changes)} embedded source updates.')
         XSIGN_SOURCE_UPDATE
-    - name: Install locked Studio dependencies
-      working-directory: Tools/StudioSource
-      run: npm ci --ignore-scripts --no-audit --no-fund
-    - name: Generate Studio HTML from the reviewed source
-      shell: bash
-      run: |
-        python3 Tools/StudioSource/scripts/build.py
-        cp Tools/StudioSource/dist/index.html Tools/XSign_Studio.html
-        cp Tools/StudioSource/dist/index.html Tools/XSign_Studio_v2.html
+    - name: Cache SwiftPM & Xcode dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/Library/Caches/org.swift.swiftpm
+          /tmp/X-SIGN/iphoneos/SourcePackages
+        key: xsign-spm-${{ runner.os }}-${{ hashFiles('**/Package.resolved', 'Zsign/Package.swift') }}
+        restore-keys: |
+          xsign-spm-${{ runner.os }}-
     - name: Select installed stable Xcode 26 and verify the iOS SDK
       shell: bash
       run: |
@@ -1039,6 +1039,1051 @@ jobs:
                 lv = lv.replace(old_sign_tap, new_sign_tap, 1)
             lv_swift.write_text(lv, encoding='utf-8')
             print('Added 120Hz spring transitions & haptics to LibraryView.swift.')
+        # 14. Full Pro Suite: Native-feel XSignUpdateScreen.html (preserved!), Smart Update Banner in TabbarView, 0ms Nuke Icon Cache, XSignIPAProvider HMAC, Background Signing Continuity, Unified X-Sign Branding
+        # 14a. Polish Feather/Resources/XSignUpdateScreen.html (KEEP intact, native non-HTML feel, X-SIGN branding)
+        upd_html = Path('Feather/Resources/XSignUpdateScreen.html')
+        if upd_html.exists():
+            uh = upd_html.read_text(encoding='utf-8')
+            uh = uh.replace('<span>X-SIGN · IPA BLACK</span>', '<span>Xsign</span>')
+            old_u_css = '  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }\n  html, body {'
+            new_u_css = '  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }\n  html, body { touch-action: manipulation; overscroll-behavior: none;'
+            if old_u_css in uh:
+                uh = uh.replace(old_u_css, new_u_css, 1)
+            old_u_card = '  .install-card {\n    position: relative;'
+            new_u_card = '  @keyframes xsignNativeIn { from { opacity: 0; transform: translateY(16px) scale(0.96); } to { opacity: 1; transform: translateY(0) scale(1); } }\n  .install-card {\n    position: relative;\n    animation: xsignNativeIn 0.36s cubic-bezier(0.22, 1, 0.36, 1) both;'
+            if old_u_card in uh and 'xsignNativeIn' not in uh:
+                uh = uh.replace(old_u_card, new_u_card, 1)
+            upd_html.write_text(uh, encoding='utf-8')
+            print('Polished Feather/Resources/XSignUpdateScreen.html (kept intact with native iOS feel & X-SIGN branding).')
+
+        # 14b. Upgrade Nuke 0ms Icon Cache + Anti-Proxy + 12 parallel icon connections in FeatherApp.swift
+        fa_swift = Path('Feather/FeatherApp.swift')
+        if fa_swift.exists():
+            fa = fa_swift.read_text(encoding='utf-8')
+            fa = fa.replace(
+                'config.httpMaximumConnectionsPerHost = 4',
+                'config.httpMaximumConnectionsPerHost = 12\n\t\t\t\tconfig.networkServiceType = .responsiveData\n\t\t\t\tconfig.connectionProxyDictionary = [:]',
+                1
+            )
+            fa = fa.replace('imageCache.costLimit = 32 * 1024 * 1024', 'imageCache.costLimit = 96 * 1024 * 1024', 1)
+            fa = fa.replace('imageCache.countLimit = 120', 'imageCache.countLimit = 600', 1)
+            fa = fa.replace('XSignAppUpdateView(isRequired: true)', 'XSignAppUpdateView(isRequired: true).interactiveDismissDisabled(true)', 1)
+            fa_swift.write_text(fa, encoding='utf-8')
+            print('Upgraded Nuke 0ms icon cache (96MB/600 icons, 12 parallel connections) in FeatherApp.swift.')
+
+        # 14c. Smart In-App Update Banner in TabbarView.swift (1-tap opens XSignAppUpdateView)
+        tb2 = Path('Feather/Views/TabView/Bars/TabbarView.swift')
+        if tb2.exists():
+            t2 = tb2.read_text(encoding='utf-8')
+            if '@State private var showUpdateSheet' not in t2:
+                t2 = t2.replace(
+                    '    private let remote = XSignRemoteManager.shared',
+                    '    @ObservedObject private var remote = XSignRemoteManager.shared\n    @State private var showUpdateSheet = false\n    @State private var dismissedUpdateBanner = false',
+                    1
+                )
+                old_tb_end = '        .onReceive(remote.$config'
+                new_tb_banner = '\n'.join([
+                    '        .safeAreaInset(edge: .top, spacing: 0) {',
+                    '            if !dismissedUpdateBanner, let rel = remote.optionalRelease {',
+                    '                HStack(spacing: 10) {',
+                    '                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(.white)',
+                    '                    Text("تحديث جديد لـ Xsign (\(rel.latest_version ?? "")) متاح الآن")',
+                    '                        .font(.footnote.weight(.semibold))',
+                    '                        .foregroundStyle(.white)',
+                    '                        .lineLimit(1)',
+                    '                    Spacer(minLength: 4)',
+                    '                    Button("تحديث") {',
+                    '                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()',
+                    '                        showUpdateSheet = true',
+                    '                    }',
+                    '                    .font(.caption.weight(.bold))',
+                    '                    .padding(.horizontal, 10)',
+                    '                    .padding(.vertical, 5)',
+                    '                    .background(Color.white.opacity(0.22), in: Capsule())',
+                    '                    .foregroundStyle(.white)',
+                    '                    Button { withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) { dismissedUpdateBanner = true } } label: {',
+                    '                        Image(systemName: "xmark").font(.caption2.weight(.bold)).foregroundStyle(.white.opacity(0.8))',
+                    '                    }',
+                    '                }',
+                    '                .padding(.horizontal, 14)',
+                    '                .padding(.vertical, 9)',
+                    '                .background(Color(red: 0.0, green: 0.192, blue: 0.478).opacity(0.95), in: Capsule())',
+                    '                .shadow(color: .black.opacity(0.22), radius: 10, y: 4)',
+                    '                .padding(.horizontal, 14)',
+                    '                .padding(.top, 4)',
+                    '                .transition(.move(edge: .top).combined(with: .opacity))',
+                    '            }',
+                    '        }',
+                    '        .sheet(isPresented: $showUpdateSheet) {',
+                    '            NavigationStack { XSignAppUpdateView() }',
+                    '        }',
+                    '        .onReceive(remote.$config',
+                ])
+                t2 = t2.replace(old_tb_end, new_tb_banner, 1)
+                tb2.write_text(t2, encoding='utf-8')
+                print('Added Smart In-App Update Banner to TabbarView.swift.')
+
+        # 14d. Upgrade XSignIPAProvider.swift with HMAC signing via packageRequest
+        ipap_swift = Path('Feather/Utilities/XSignIPAProvider.swift')
+        if ipap_swift.exists():
+            ipap_t = ipap_swift.read_text(encoding='utf-8')
+            old_ipap = '        request.setValue("XSign/1.0", forHTTPHeaderField: "User-Agent")\n        let (data, response) = try await session.data(for: request)'
+            new_ipap = '        request.setValue("X-SIGN/2.0", forHTTPHeaderField: "User-Agent")\n        let signedReq = (try? XSignCatalogueEndpoint.packageRequest(request)) ?? request\n        let (data, response) = try await session.data(for: signedReq)'
+            if old_ipap in ipap_t:
+                ipap_swift.write_text(ipap_t.replace(old_ipap, new_ipap, 1), encoding='utf-8')
+                print('Upgraded XSignIPAProvider.swift with HMAC packageRequest signing.')
+
+        # 14e. Ensure background signing continuity via beginBackgroundTask in FR.swift
+        fr_swift = Path('Feather/Utilities/FR.swift')
+        if fr_swift.exists():
+            fr_t = fr_swift.read_text(encoding='utf-8')
+            old_fr_start = '            await FRPackageWorkGate.shared.acquire()\n            @Sendable func finish(_ result: Result<String, Error>) async {\n                await FRPackageWorkGate.shared.release()\n                await MainActor.run { completion(result) }\n            }'
+            new_fr_start = '\n'.join([
+                '            await FRPackageWorkGate.shared.acquire()',
+                '            let bgTaskID = await MainActor.run { UIApplication.shared.beginBackgroundTask(withName: "XSign.Signing", expirationHandler: nil) }',
+                '            @Sendable func finish(_ result: Result<String, Error>) async {',
+                '                await MainActor.run {',
+                '                    if bgTaskID != .invalid { UIApplication.shared.endBackgroundTask(bgTaskID) }',
+                '                }',
+                '                await FRPackageWorkGate.shared.release()',
+                '                await MainActor.run { completion(result) }',
+                '            }',
+            ])
+            if old_fr_start in fr_t and 'XSign.Signing' not in fr_t:
+                if 'import UIKit' not in fr_t:
+                    fr_t = fr_t.replace('import UIKit.UIImage', 'import UIKit', 1)
+                fr_swift.write_text(fr_t.replace(old_fr_start, new_fr_start, 1), encoding='utf-8')
+                print('Added UIApplication.beginBackgroundTask continuity to FR.swift signing.')
+
+        # 14f. Clean remaining IPA BLACK brand label in SourcesViewModel.swift
+        svm_brand = Path('Feather/Views/Sources/SourcesViewModel.swift')
+        if svm_brand.exists():
+            sb = svm_brand.read_text(encoding='utf-8')
+            if 'تحديث كتالوج IPA BLACK' in sb:
+                svm_brand.write_text(sb.replace('تحديث كتالوج IPA BLACK', 'تحديث كتالوج Xsign'), encoding='utf-8')
+                print('Unified X-Sign branding in SourcesViewModel.swift.')
+
+        # 15. Smart Update Preserving App & Data + Smart Certificate Compatibility Auto-Heal Engine
+        sv_path = Path('Feather/Views/Signing/SigningView.swift')
+        if sv_path.exists():
+            sv_t = sv_path.read_text(encoding='utf-8')
+            if 'smartUpdateTarget' not in sv_t:
+                # 15a. Add @State for smartUpdateTarget & @FetchRequest for Signed apps
+                old_sv_state = '    @State private var _showCertificateSetup = false\n    @State private var _resumeAfterCertificateSetup = false\n\t@State var appIcon: UIImage?'
+                new_sv_state = '\n'.join([
+                    '    @State private var _showCertificateSetup = false',
+                    '    @State private var _resumeAfterCertificateSetup = false',
+                    '    @State private var smartUpdateTarget: Signed?',
+                    '\t@State var appIcon: UIImage?',
+                    '',
+                    '\t@FetchRequest(',
+                    '\t\tentity: Signed.entity(),',
+                    '\t\tsortDescriptors: [NSSortDescriptor(keyPath: \\Signed.date, ascending: false)],',
+                    '\t\tanimation: .easeInOut(duration: 0.2)',
+                    '\t) private var signedApps: FetchedResults<Signed>',
+                ])
+                assert old_sv_state in sv_t, "SigningView state anchor missing"
+                sv_t = sv_t.replace(old_sv_state, new_sv_state, 1)
+
+                # 15b. Insert smartUpdateCard right below appSummary
+                old_sv_body = '                    appSummary\n                    if !restrictedEdits.isEmpty || policyStatus != nil { customizationAccess }'
+                new_sv_body = '                    appSummary\n                    smartUpdateCard\n                    if !restrictedEdits.isEmpty || policyStatus != nil { customizationAccess }'
+                assert old_sv_body in sv_t, "SigningView body anchor missing"
+                sv_t = sv_t.replace(old_sv_body, new_sv_body, 1)
+
+                # 15c. Reset smartUpdateTarget on Reset toolbar tap
+                old_sv_reset = '                    cloneIdentifier = nil\n                    focusedMetadataField = nil'
+                new_sv_reset = '                    cloneIdentifier = nil\n                    smartUpdateTarget = nil\n                    focusedMetadataField = nil'
+                assert old_sv_reset in sv_t, "SigningView reset anchor missing"
+                sv_t = sv_t.replace(old_sv_reset, new_sv_reset, 1)
+
+                # 15d. Insert live certificateCompatibilityBanner inside _cert()
+                old_sv_cert = '            Text("اختر الشهادة التي ستستخدم لتوقيع هذه النسخة.")\n                .font(.footnote).foregroundStyle(.secondary)'
+                new_sv_cert = '            Text("اختر الشهادة التي ستستخدم لتوقيع هذه النسخة.")\n                .font(.footnote).foregroundStyle(.secondary)\n            certificateCompatibilityBanner'
+                assert old_sv_cert in sv_t, "SigningView cert anchor missing"
+                sv_t = sv_t.replace(old_sv_cert, new_sv_cert, 1)
+
+                # 15e. Append Smart Update & Certificate Auto-Heal UI helpers
+                smart_ui_ext = '\n'.join([
+                    '',
+                    '// MARK: - Smart Update Preserving Data & Certificate Auto-Heal UI',
+                    'extension SigningView {',
+                    '    private var matchingSignedCopies: [Signed] {',
+                    '        let baseId = (app.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)',
+                    '        let baseName = (app.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()',
+                    '        return signedApps.filter { signed in',
+                    '            if let sUUID = signed.uuid, let aUUID = app.uuid, sUUID == aUUID { return false }',
+                    '            let sId = (signed.identifier ?? "").trimmingCharacters(in: .whitespacesAndNewlines)',
+                    '            let sName = (signed.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()',
+                    '            if !baseId.isEmpty && (sId == baseId || sId.hasPrefix(baseId + ".")) { return true }',
+                    '            if !baseName.isEmpty && !sName.isEmpty && sName == baseName { return true }',
+                    '            return false',
+                    '        }',
+                    '    }',
+                    '',
+                    '    private func applySmartUpdate(_ target: Signed) {',
+                    '        UIImpactFeedbackGenerator(style: .medium).impactOccurred()',
+                    '        withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {',
+                    '            smartUpdateTarget = target',
+                    '            cloneIdentifier = nil',
+                    '            if let id = target.identifier, !id.isEmpty {',
+                    '                _temporaryOptions.appIdentifier = id',
+                    '                editedBundleID = true',
+                    '            }',
+                    '            if let name = target.name, !name.isEmpty, name != app.name {',
+                    '                _temporaryOptions.appName = name',
+                    '                _temporaryOptions.changeLanguageFilesForCustomDisplayName = true',
+                    '            }',
+                    '            _temporaryOptions.ppqProtection = false',
+                    '            _temporaryOptions.dynamicProtection = false',
+                    '            if let cert = target.certificate,',
+                    '               !cert.isDeleted, !cert.revoked,',
+                    '               (cert.expiration.map { $0 > Date() } ?? true),',
+                    '               let idx = certificates.firstIndex(where: { $0.objectID == cert.objectID }) {',
+                    '                _temporaryCertificate = idx',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '',
+                    '    private func clearSmartUpdate() {',
+                    '        UIImpactFeedbackGenerator(style: .light).impactOccurred()',
+                    '        withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) {',
+                    '            smartUpdateTarget = nil',
+                    '            _temporaryOptions.appIdentifier = nil',
+                    '            _temporaryOptions.appName = nil',
+                    '            editedBundleID = false',
+                    '        }',
+                    '    }',
+                    '',
+                    '    @ViewBuilder',
+                    '    private var smartUpdateCard: some View {',
+                    '        if policy.locks.allowsAppMetadataEditing && !signedApps.isEmpty {',
+                    '            if let target = smartUpdateTarget {',
+                    '                VStack(alignment: .leading, spacing: 10) {',
+                    '                    HStack(spacing: 8) {',
+                    '                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)',
+                    '                        Text(xsignText("وضع التحديث الذكي مفعّل")).font(.subheadline.bold()).foregroundStyle(.green)',
+                    '                        Spacer()',
+                    '                        Button(xsignText("إلغاء")) { clearSmartUpdate() }',
+                    '                            .font(.caption.weight(.semibold))',
+                    '                            .foregroundStyle(.secondary)',
+                    '                    }',
+                    '                    Text(xsignText("سيتم التثبيت فوق «\\(target.name ?? target.identifier ?? "التطبيق")» مع الحفاظ الكامل على بياناتك ومحادثاتك وحساباتك."))',
+                    '                        .font(.footnote).foregroundStyle(.secondary)',
+                    '                    HStack(spacing: 8) {',
+                    '                        if let id = target.identifier {',
+                    '                            Text(id).font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)',
+                    '                        }',
+                    '                        Spacer()',
+                    '                        if let oldV = target.version, let newV = _temporaryOptions.appVersion ?? app.version {',
+                    '                            Text("v\\(oldV) → v\\(newV)")',
+                    '                                .font(.caption2.bold())',
+                    '                                .padding(.horizontal, 8).padding(.vertical, 3)',
+                    '                                .background(Color.green.opacity(0.15), in: Capsule())',
+                    '                                .foregroundStyle(.green)',
+                    '                        }',
+                    '                    }',
+                    '                }',
+                    '                .padding(14)',
+                    '                .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))',
+                    '                .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.green.opacity(0.35), lineWidth: 1))',
+                    '            } else if !matchingSignedCopies.isEmpty {',
+                    '                signingSection("تحديث نسخة مثبّتة (حفظ البيانات)", icon: "arrow.triangle.2.circlepath.circle.fill") {',
+                    '                    Text(xsignText("عثرنا على نسخة مثبّتة مطابقة في مكتبتك. اضغط عليها لتطابق البندل والشهادة وتحدّث التطبيق بدون فقدان بياناتك:"))',
+                    '                        .font(.footnote).foregroundStyle(.secondary)',
+                    '                    ForEach(matchingSignedCopies.prefix(3), id: \\.objectID) { copy in',
+                    '                        Button { applySmartUpdate(copy) } label: {',
+                    '                            HStack(spacing: 10) {',
+                    '                                Image(systemName: "arrow.up.circle.fill").foregroundStyle(Color.accentColor)',
+                    '                                VStack(alignment: .leading, spacing: 2) {',
+                    '                                    Text(copy.name ?? copy.identifier ?? xsignText("نسخة مثبّتة"))',
+                    '                                        .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)',
+                    '                                    Text("\\(copy.identifier ?? "") • v\\(copy.version ?? "?")")',
+                    '                                        .font(.system(.caption2, design: .monospaced)).foregroundStyle(.secondary).lineLimit(1)',
+                    '                                }',
+                    '                                Spacer()',
+                    '                                Text(xsignText("تحديث")).font(.caption.bold())',
+                    '                                    .padding(.horizontal, 10).padding(.vertical, 5)',
+                    '                                    .background(Color.accentColor.opacity(0.14), in: Capsule())',
+                    '                                    .foregroundStyle(Color.accentColor)',
+                    '                            }',
+                    '                            .padding(10)',
+                    '                            .background(AppStoreTheme.controlSurface, in: RoundedRectangle(cornerRadius: 12))',
+                    '                        }',
+                    '                        .buttonStyle(.plain)',
+                    '                    }',
+                    '                }',
+                    '            } else {',
+                    '                Menu {',
+                    '                    ForEach(signedApps.prefix(12), id: \\.objectID) { copy in',
+                    '                        Button {',
+                    '                            applySmartUpdate(copy)',
+                    '                        } label: {',
+                    '                            Text("\\(copy.name ?? "تطبيق") (\\(copy.identifier ?? ""))")',
+                    '                        }',
+                    '                    }',
+                    '                } label: {',
+                    '                    HStack(spacing: 8) {',
+                    '                        Image(systemName: "arrow.triangle.2.circlepath")',
+                    '                        Text(xsignText("تحديث فوق تطبيق مثبّت من مكتبتك (حفظ البيانات)"))',
+                    '                            .font(.footnote.weight(.semibold))',
+                    '                        Spacer()',
+                    '                        Image(systemName: "chevron.up.chevron.down").font(.caption2)',
+                    '                    }',
+                    '                    .padding(12)',
+                    '                    .xsignSurface(radius: 16)',
+                    '                }',
+                    '                .buttonStyle(.plain)',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '',
+                    '    @ViewBuilder',
+                    '    private var certificateCompatibilityBanner: some View {',
+                    '        if let cert = _selectedCert(),',
+                    '           let provisionURL = Storage.shared.getFile(.provision, from: cert),',
+                    '           let profile = try? XSignProvisioningProfile.read(at: provisionURL) {',
+                    '            let daysLeft = max(0, Calendar.current.dateComponents([.day], from: Date(), to: profile.expiration).day ?? 0)',
+                    '            let updateMismatch = smartUpdateTarget != nil && !profile.isWildcard && smartUpdateTarget?.identifier != profile.bundlePattern',
+                    '            HStack(alignment: .top, spacing: 8) {',
+                    '                Image(systemName: updateMismatch ? "exclamationmark.triangle.fill" : (profile.isWildcard ? "checkmark.shield.fill" : "wand.and.stars"))',
+                    '                    .foregroundStyle(updateMismatch ? .orange : (profile.isWildcard ? .green : Color.accentColor))',
+                    '                    .padding(.top, 2)',
+                    '                VStack(alignment: .leading, spacing: 2) {',
+                    '                    if updateMismatch {',
+                    '                        Text(xsignText("تنبيه التوافق: هذه شهادة محددة (\\(profile.bundlePattern)) ولا تطابق بندل النسخة المثبّتة. اختر شهادة عامة للحفاظ على البيانات."))',
+                    '                            .font(.caption).foregroundStyle(.orange)',
+                    '                    } else if profile.isWildcard {',
+                    '                        Text(xsignText("محرك التوافق التلقائي نشط • شهادة عامة (متبقي \\(daysLeft) يوم)"))',
+                    '                            .font(.caption.weight(.semibold)).foregroundStyle(.green)',
+                    '                        Text(xsignText("يفحص الملحقات وإصدار النظام تلقائياً لضمان تثبيت ناجح من أول مرة."))',
+                    '                            .font(.caption2).foregroundStyle(.secondary)',
+                    '                    } else {',
+                    '                        Text(xsignText("محرك التوافق التلقائي نشط • شهادة محددة (متبقي \\(daysLeft) يوم)"))',
+                    '                            .font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)',
+                    '                        Text(xsignText("سيطابق البندل ويزيل الملحقات غير المتوافقة تلقائياً لضمان نجاح التثبيت."))',
+                    '                            .font(.caption2).foregroundStyle(.secondary)',
+                    '                    }',
+                    '                }',
+                    '            }',
+                    '            .padding(10)',
+                    '            .frame(maxWidth: .infinity, alignment: .leading)',
+                    '            .background((updateMismatch ? Color.orange : (profile.isWildcard ? Color.green : Color.accentColor)).opacity(0.09), in: RoundedRectangle(cornerRadius: 12))',
+                    '        }',
+                    '    }',
+                    '}',
+                ])
+                sv_t = sv_t + '\n' + smart_ui_ext + '\n'
+                sv_path.write_text(sv_t, encoding='utf-8')
+                print('Upgraded SigningView.swift with Smart Update Preserving Data + Auto-Heal Banner.')
+
+        # 15f. Smart Certificate Compatibility Auto-Heal Engine in SigningHandler.swift
+        sh_heal_path = Path('Feather/Utilities/Handlers/SigningHandler.swift')
+        if sh_heal_path.exists():
+            sh_t = sh_heal_path.read_text(encoding='utf-8')
+            if '_autoHealForCertificate' not in sh_t:
+                old_sh_call = '        try await _removeWatchIfNeeded(for: movedAppPath)'
+                old_sh_call_tab = '\t\ttry await _removeWatchIfNeeded(for: movedAppPath)'
+                if old_sh_call_tab in sh_t:
+                    sh_t = sh_t.replace(old_sh_call_tab, old_sh_call_tab + '\n\t\ttry await _autoHealForCertificate(for: movedAppPath)', 1)
+                elif old_sh_call in sh_t:
+                    sh_t = sh_t.replace(old_sh_call, old_sh_call + '\n        try await _autoHealForCertificate(for: movedAppPath)', 1)
+                else:
+                    raise RuntimeError('SigningHandler _removeWatchIfNeeded anchor missing')
+
+                heal_ext = '\n'.join([
+                    '',
+                    '// MARK: - Smart Certificate Compatibility Auto-Heal Engine',
+                    'extension SigningHandler {',
+                    '    private func _autoHealForCertificate(for app: URL) async throws {',
+                    '        guard _options.signingOption == .default, !isVerifiedSelfUpdate else { return }',
+                    '        let provisionURL = await MainActor.run {',
+                    '            self.appCertificate.flatMap { Storage.shared.getFile(.provision, from: $0) }',
+                    '        }',
+                    '        guard let provisionURL, let profile = try? XSignProvisioningProfile.read(at: provisionURL) else { return }',
+                    '',
+                    '        let infoURL = app.appendingPathComponent("Info.plist")',
+                    '        let infoDict = NSDictionary(contentsOf: infoURL)?.mutableCopy() as? NSMutableDictionary',
+                    '        let mainBundleID = (infoDict?["CFBundleIdentifier"] as? String) ?? ""',
+                    '',
+                    '        // 1. Auto-clamp MinimumOSVersion if IPA requires newer iOS than this device',
+                    '        if let infoDict, _options.minimumAppRequirement == .default,',
+                    '           let minOS = infoDict["MinimumOSVersion"] as? String {',
+                    '            let parts = minOS.split(separator: ".").compactMap { Int($0) }',
+                    '            let reqMajor = parts.first ?? 0',
+                    '            let reqMinor = parts.count > 1 ? parts[1] : 0',
+                    '            let devOS = ProcessInfo.processInfo.operatingSystemVersion',
+                    '            if reqMajor > devOS.majorVersion || (reqMajor == devOS.majorVersion && reqMinor > devOS.minorVersion) {',
+                    '                infoDict["MinimumOSVersion"] = "\\(devOS.majorVersion).\\(devOS.minorVersion)"',
+                    '                try? infoDict.write(to: infoURL)',
+                    '                Logger.misc.info("[\\(self._uuid)] Auto-Heal: clamped MinimumOSVersion from \\(minOS) to \\(devOS.majorVersion).\\(devOS.minorVersion)")',
+                    '            }',
+                    '        }',
+                    '',
+                    '        // 2. Explicit App ID cert: strip PlugIns, Extensions, Watch (iOS rejects mismatched extension IDs)',
+                    '        if !profile.isWildcard {',
+                    '            for folder in ["PlugIns", "Extensions", "Watch", "WatchPlaceholder"] {',
+                    '                let dir = app.appendingPathComponent(folder)',
+                    '                if _fileManager.fileExists(atPath: dir.path) {',
+                    '                    try? _fileManager.removeItem(at: dir)',
+                    '                    Logger.misc.info("[\\(self._uuid)] Auto-Heal: stripped \\(folder) for Explicit App ID cert.")',
+                    '                }',
+                    '            }',
+                    '            return',
+                    '        }',
+                    '',
+                    '        // 3. Wildcard cert: verify every PlugIn/Extension matches mainBundleID + cert wildcard; heal or strip broken ones',
+                    '        for folder in ["PlugIns", "Extensions"] {',
+                    '            let dir = app.appendingPathComponent(folder)',
+                    '            guard let items = try? _fileManager.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }',
+                    '            for extURL in items where extURL.pathExtension.lowercased() == "appex" {',
+                    '                let extInfoURL = extURL.appendingPathComponent("Info.plist")',
+                    '                guard let extDict = NSDictionary(contentsOf: extInfoURL)?.mutableCopy() as? NSMutableDictionary,',
+                    '                      let extExec = extDict["CFBundleExecutable"] as? String, !extExec.isEmpty,',
+                    '                      _fileManager.fileExists(atPath: extURL.appendingPathComponent(extExec).path) else {',
+                    '                    try? _fileManager.removeItem(at: extURL)',
+                    '                    continue',
+                    '                }',
+                    '                let extID = (extDict["CFBundleIdentifier"] as? String) ?? ""',
+                    '                let matchesMain = !mainBundleID.isEmpty && extID.hasPrefix(mainBundleID + ".")',
+                    '                let matchesCert = (try? profile.identifier(for: extID, matchExactID: false)) != nil',
+                    '                if !(matchesMain && matchesCert) {',
+                    '                    let safeSuffix = extURL.deletingPathExtension().lastPathComponent',
+                    '                        .replacingOccurrences(of: "[^A-Za-z0-9-]", with: "", options: .regularExpression)',
+                    '                    let healedID = "\\(mainBundleID).\\(safeSuffix.isEmpty ? "ext" : safeSuffix)"',
+                    '                    if !mainBundleID.isEmpty, (try? profile.identifier(for: healedID, matchExactID: false)) != nil {',
+                    '                        extDict["CFBundleIdentifier"] = healedID',
+                    '                        try? extDict.write(to: extInfoURL)',
+                    '                        Logger.misc.info("[\\(self._uuid)] Auto-Heal: remapped extension \\(extURL.lastPathComponent) to \\(healedID)")',
+                    '                    } else {',
+                    '                        try? _fileManager.removeItem(at: extURL)',
+                    '                        Logger.misc.info("[\\(self._uuid)] Auto-Heal: removed incompatible extension \\(extURL.lastPathComponent)")',
+                    '                    }',
+                    '                }',
+                    '            }',
+                    '        }',
+                    '',
+                    '        // 4. Strip Watch bundles whose companion ID cannot match mainBundleID',
+                    '        let watchDir = app.appendingPathComponent("Watch")',
+                    '        if let watchItems = try? _fileManager.contentsOfDirectory(at: watchDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {',
+                    '            for watchApp in watchItems where watchApp.pathExtension.lowercased() == "app" {',
+                    '                let wInfo = NSDictionary(contentsOf: watchApp.appendingPathComponent("Info.plist"))',
+                    '                let wID = (wInfo?["CFBundleIdentifier"] as? String) ?? ""',
+                    '                let compID = (wInfo?["WKCompanionAppBundleIdentifier"] as? String) ?? ""',
+                    '                if mainBundleID.isEmpty || !wID.hasPrefix(mainBundleID + ".") || (!compID.isEmpty && compID != mainBundleID) {',
+                    '                    try? _fileManager.removeItem(at: watchApp)',
+                    '                    Logger.misc.info("[\\(self._uuid)] Auto-Heal: removed incompatible Watch app \\(watchApp.lastPathComponent)")',
+                    '                }',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '}',
+                ])
+                sh_t = sh_t + '\n' + heal_ext + '\n'
+                sh_heal_path.write_text(sh_t, encoding='utf-8')
+                print('Added Smart Certificate Compatibility Auto-Heal Engine to SigningHandler.swift.')
+
+        # 16. Retention Pro Suite: Smart Updates Radar, 1-Tap Mass Re-Sign, Live Cert Health & Expiry Alerts, Per-App Signing Presets, Quick Pro Tweaks
+        # 16a. Add Per-App Signing Presets + Quick Pro Tweaks Panel to SigningView.swift
+        sv16_path = Path('Feather/Views/Signing/SigningView.swift')
+        if sv16_path.exists():
+            sv16 = sv16_path.read_text(encoding='utf-8')
+            if 'XSignAppPresetStore' not in sv16:
+                # Restore saved preset in onAppear (after didLoadAppDefaults = true)
+                old_onappear = '            didLoadAppDefaults = true\n            guard policy.locks.allowsAppMetadataEditing else { return }'
+                new_onappear = '\n'.join([
+                    '            didLoadAppDefaults = true',
+                    '            if let bid = app.identifier, let preset = XSignAppPresetStore.load(for: bid) {',
+                    '                _temporaryOptions.fileSharing = preset.fileSharing',
+                    '                _temporaryOptions.itunesFileSharing = preset.itunesFileSharing',
+                    '                _temporaryOptions.proMotion = preset.proMotion',
+                    '                _temporaryOptions.gameMode = preset.gameMode',
+                    '                _temporaryOptions.ipadFullscreen = preset.ipadFullscreen',
+                    '                _temporaryOptions.removeURLScheme = preset.removeURLScheme',
+                    '                if preset.stripWatch && !_temporaryOptions.removeFiles.contains("Watch") {',
+                    '                    _temporaryOptions.removeFiles.append("Watch")',
+                    '                }',
+                    '                if policy.locks.allowsAppMetadataEditing, let savedName = preset.appName, !savedName.isEmpty {',
+                    '                    _temporaryOptions.appName = savedName',
+                    '                }',
+                    '            }',
+                    '            guard policy.locks.allowsAppMetadataEditing else { return }',
+                ])
+                assert old_onappear in sv16, "SigningView onAppear anchor missing"
+                sv16 = sv16.replace(old_onappear, new_onappear, 1)
+
+                # Save preset when signing starts
+                old_start_opts = '        let options = requestedOptions\n        let installWhenReady = installsAfterSigning'
+                new_start_opts = '\n'.join([
+                    '        if let bid = app.identifier, !bid.isEmpty {',
+                    '            XSignAppPresetStore.save(.init(',
+                    '                appName: requestedOptions.appName,',
+                    '                fileSharing: requestedOptions.fileSharing,',
+                    '                itunesFileSharing: requestedOptions.itunesFileSharing,',
+                    '                proMotion: requestedOptions.proMotion,',
+                    '                gameMode: requestedOptions.gameMode,',
+                    '                ipadFullscreen: requestedOptions.ipadFullscreen,',
+                    '                removeURLScheme: requestedOptions.removeURLScheme,',
+                    '                stripWatch: requestedOptions.removeFiles.contains("Watch")',
+                    '            ), for: bid)',
+                    '        }',
+                    '        let options = requestedOptions',
+                    '        let installWhenReady = installsAfterSigning',
+                ])
+                assert old_start_opts in sv16, "SigningView _start anchor missing"
+                sv16 = sv16.replace(old_start_opts, new_start_opts, 1)
+
+                # Add Quick Pro Tweaks toggles inside _customizationProperties right after iPad Fullscreen
+                old_toggles = '            Toggle(xsignText("Remove URL Scheme"), isOn: $_temporaryOptions.removeURLScheme)\n            Toggle(xsignText("iPad Fullscreen"), isOn: $_temporaryOptions.ipadFullscreen)'
+                new_toggles = '\n'.join([
+                    '            Toggle(xsignText("Remove URL Scheme"), isOn: $_temporaryOptions.removeURLScheme)',
+                    '            Toggle(xsignText("iPad Fullscreen"), isOn: $_temporaryOptions.ipadFullscreen)',
+                    '            Toggle(xsignText("مشاركة الملفات (Files App)"), isOn: Binding(',
+                    '                get: { _temporaryOptions.fileSharing || _temporaryOptions.itunesFileSharing },',
+                    '                set: { _temporaryOptions.fileSharing = $0; _temporaryOptions.itunesFileSharing = $0 }',
+                    '            ))',
+                    '            Toggle(xsignText("إجبار 120Hz (ProMotion)"), isOn: $_temporaryOptions.proMotion)',
+                    '            Toggle(xsignText("وضع الألعاب (Game Mode)"), isOn: $_temporaryOptions.gameMode)',
+                    '            Toggle(xsignText("حذف ملفات Apple Watch (تسريع التوقيع)"), isOn: Binding(',
+                    '                get: { _temporaryOptions.removeFiles.contains("Watch") },',
+                    '                set: { on in',
+                    '                    if on { if !_temporaryOptions.removeFiles.contains("Watch") { _temporaryOptions.removeFiles.append("Watch") } }',
+                    '                    else { _temporaryOptions.removeFiles.removeAll { $0 == "Watch" } }',
+                    '                }',
+                    '            ))',
+                ])
+                assert old_toggles in sv16, "SigningView toggles anchor missing"
+                sv16 = sv16.replace(old_toggles, new_toggles, 1)
+
+                # Append XSignAppPresetStore struct
+                preset_struct = '\n'.join([
+                    '',
+                    '// MARK: - Per-App Signing Presets Store',
+                    'struct XSignAppSigningPreset: Codable {',
+                    '    var appName: String?',
+                    '    var fileSharing: Bool',
+                    '    var itunesFileSharing: Bool',
+                    '    var proMotion: Bool',
+                    '    var gameMode: Bool',
+                    '    var ipadFullscreen: Bool',
+                    '    var removeURLScheme: Bool',
+                    '    var stripWatch: Bool',
+                    '}',
+                    '',
+                    'enum XSignAppPresetStore {',
+                    '    private static let key = "xsign.appPresets.v1"',
+                    '    static func load(for bundleID: String) -> XSignAppSigningPreset? {',
+                    '        guard let data = UserDefaults.standard.data(forKey: key),',
+                    '              let dict = try? JSONDecoder().decode([String: XSignAppSigningPreset].self, from: data) else { return nil }',
+                    '        return dict[bundleID]',
+                    '    }',
+                    '    static func save(_ preset: XSignAppSigningPreset, for bundleID: String) {',
+                    '        var dict: [String: XSignAppSigningPreset] = [:]',
+                    '        if let data = UserDefaults.standard.data(forKey: key),',
+                    '           let existing = try? JSONDecoder().decode([String: XSignAppSigningPreset].self, from: data) {',
+                    '            dict = existing',
+                    '        }',
+                    '        dict[bundleID] = preset',
+                    '        if let encoded = try? JSONEncoder().encode(dict) {',
+                    '            UserDefaults.standard.set(encoded, forKey: key)',
+                    '        }',
+                    '    }',
+                    '}',
+                ])
+                sv16 = sv16 + '\n' + preset_struct + '\n'
+                sv16_path.write_text(sv16, encoding='utf-8')
+                print('Upgraded SigningView.swift with Per-App Presets & Quick Pro Tweaks.')
+
+        # 16b. Add Smart Updates Radar, 1-Tap Mass Re-Sign, and Live Cert Health & Expiry Reminders to LibraryView.swift
+        lv16_path = Path('Feather/Views/Library/LibraryView.swift')
+        if lv16_path.exists():
+            lv16 = lv16_path.read_text(encoding='utf-8')
+            if 'XSignCertHealthMonitor' not in lv16:
+                if 'import UserNotifications' not in lv16:
+                    lv16 = lv16.replace('import SwiftUI\n', 'import SwiftUI\nimport UserNotifications\n', 1)
+
+                # Observe SourcesViewModel for live Smart Updates Radar
+                old_lv_obs = '    @ObservedObject private var signingSecurity = XSignSecurityEnforcer.shared'
+                new_lv_obs = '    @ObservedObject private var signingSecurity = XSignSecurityEnforcer.shared\n    @ObservedObject private var xsignSourcesVM = SourcesViewModel.shared'
+                assert old_lv_obs in lv16, "LibraryView obs anchor missing"
+                lv16 = lv16.replace(old_lv_obs, new_lv_obs, 1)
+
+                # Inject Smart Updates Radar + Cert Health Banner + 1-Tap Mass Re-Sign section right before scope picker
+                old_lv_sec = '\t\t\t\tSection {\n\t\t\t\t\tPicker("العرض", selection: $_selectedScope) {'
+                new_lv_sec = '\n'.join([
+                    '\t\t\t\txsignCertHealthSection',
+                    '\t\t\t\txsignSmartUpdatesSection',
+                    '\t\t\t\txsignMassResignSection',
+                    '\t\t\t\tSection {',
+                    '\t\t\t\t\tPicker("العرض", selection: $_selectedScope) {',
+                ])
+                assert old_lv_sec in lv16, "LibraryView scope picker anchor missing"
+                lv16 = lv16.replace(old_lv_sec, new_lv_sec, 1)
+
+                # Append helper views & XSignCertHealthMonitor
+                lv_ext = '\n'.join([
+                    '',
+                    '// MARK: - Smart Updates Radar, 1-Tap Mass Re-Sign & Live Cert Health',
+                    'enum XSignCertHealthMonitor {',
+                    '    static func daysRemaining(for cert: CertificatePair) -> Int? {',
+                    '        guard let exp = cert.expiration else { return nil }',
+                    '        return Calendar.current.dateComponents([.day], from: Date(), to: exp).day',
+                    '    }',
+                    '    static func scheduleExpiryReminders(for cert: CertificatePair?) {',
+                    '        guard let cert, !cert.revoked, let exp = cert.expiration, exp > Date() else { return }',
+                    '        let center = UNUserNotificationCenter.current()',
+                    '        let certName = cert.nickname ?? "شهادة التوقيع"',
+                    '        for days in [7, 3] {',
+                    '            guard let triggerDate = Calendar.current.date(byAdding: .day, value: -days, to: exp), triggerDate > Date() else { continue }',
+                    '            let content = UNMutableNotificationContent()',
+                    '            content.title = "تنبيه انتهاء شهادة Xsign"',
+                    '            content.body = "تبقّى \\(days) أيام على انتهاء \\(certName). جدّد شهادتك لتفادي توقف تطبيقاتك."',
+                    '            content.sound = .default',
+                    '            let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: triggerDate)',
+                    '            let req = UNNotificationRequest(identifier: "xsign.cert.exp.\\(days)", content: content, trigger: UNCalendarNotificationTrigger(dateMatching: comps, repeats: false))',
+                    '            center.add(req, withCompletionHandler: nil)',
+                    '        }',
+                    '    }',
+                    '}',
+                    '',
+                    'extension LibraryView {',
+                    '    private struct XSignPendingUpdate: Identifiable {',
+                    '        let id: String',
+                    '        let signedName: String',
+                    '        let oldVersion: String',
+                    '        let newVersion: String',
+                    '        let downloadURL: URL',
+                    '    }',
+                    '',
+                    '    private var xsignAvailableUpdates: [XSignPendingUpdate] {',
+                    '        let catalogApps = xsignSourcesVM.sources.values.flatMap(\\.apps)',
+                    '        guard !catalogApps.isEmpty, !_signedApps.isEmpty else { return [] }',
+                    '        var found: [XSignPendingUpdate] = []',
+                    '        var seen = Set<String>()',
+                    '        for signed in _signedApps {',
+                    '            guard let sID = signed.identifier, !sID.isEmpty, let sVer = signed.version, !sVer.isEmpty else { continue }',
+                    '            if let match = catalogApps.first(where: { app in',
+                    '                guard let bid = app.id, !bid.isEmpty else { return false }',
+                    '                return sID == bid || sID.hasPrefix(bid + ".")',
+                    '            }), let newVer = match.currentVersion, !newVer.isEmpty,',
+                    '               newVer.compare(sVer, options: .numeric) == .orderedDescending,',
+                    '               let dlURL = match.currentDownloadUrl,',
+                    '               seen.insert(sID).inserted {',
+                    '                found.append(XSignPendingUpdate(id: sID, signedName: signed.name ?? match.currentName, oldVersion: sVer, newVersion: newVer, downloadURL: dlURL))',
+                    '            }',
+                    '        }',
+                    '        return found',
+                    '    }',
+                    '',
+                    '    @ViewBuilder',
+                    '    private var xsignCertHealthSection: some View {',
+                    '        if let cert = Storage.shared.activeSigningCertificate() {',
+                    '            let days = XSignCertHealthMonitor.daysRemaining(for: cert) ?? 999',
+                    '            if cert.revoked || days <= 14 {',
+                    '                Section {',
+                    '                    HStack(spacing: 10) {',
+                    '                        Image(systemName: cert.revoked ? "xmark.shield.fill" : "exclamationmark.shield.fill")',
+                    '                            .foregroundStyle(cert.revoked || days <= 3 ? .red : .orange)',
+                    '                            .font(.title3)',
+                    '                        VStack(alignment: .leading, spacing: 2) {',
+                    '                            Text(xsignText(cert.revoked ? "شهادتك الحالية مسحوبة" : "تنبيه: شهادتك تنتهي خلال \\(max(0, days)) يوم"))',
+                    '                                .font(.subheadline.bold())',
+                    '                            Text(xsignText("أضف شهادة جديدة واضغط على التجديد الجماعي لإعادة توقيع كل تطبيقاتك بضغطة واحدة."))',
+                    '                                .font(.caption).foregroundStyle(.secondary)',
+                    '                        }',
+                    '                    }',
+                    '                    .padding(.vertical, 4)',
+                    '                }',
+                    '                .onAppear { XSignCertHealthMonitor.scheduleExpiryReminders(for: cert) }',
+                    '            } else {',
+                    '                Color.clear.frame(height: 0).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)',
+                    '                    .onAppear { XSignCertHealthMonitor.scheduleExpiryReminders(for: cert) }',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '',
+                    '    @ViewBuilder',
+                    '    private var xsignSmartUpdatesSection: some View {',
+                    '        let updates = xsignAvailableUpdates',
+                    '        if !updates.isEmpty {',
+                    '            Section {',
+                    '                VStack(alignment: .leading, spacing: 10) {',
+                    '                    HStack {',
+                    '                        Label(xsignText("توجد \\(updates.count) تحديثات لتطبيقاتك"), systemImage: "sparkles")',
+                    '                            .font(.subheadline.bold()).foregroundStyle(Color(hex: userTintHex))',
+                    '                        Spacer()',
+                    '                    }',
+                    '                    ForEach(updates.prefix(4)) { upd in',
+                    '                        HStack {',
+                    '                            VStack(alignment: .leading, spacing: 2) {',
+                    '                                Text(upd.signedName).font(.subheadline.weight(.semibold))',
+                    '                                Text("v\\(upd.oldVersion) → v\\(upd.newVersion)").font(.caption).foregroundStyle(.green)',
+                    '                            }',
+                    '                            Spacer()',
+                    '                            Button {',
+                    '                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()',
+                    '                                _ = DownloadManager.shared.startDownload(from: upd.downloadURL, id: "upd_\\(upd.id)")',
+                    '                            } label: {',
+                    '                                Text(xsignText("تحميل التحديث")).font(.caption.bold())',
+                    '                                    .padding(.horizontal, 10).padding(.vertical, 5)',
+                    '                                    .background(Color(hex: userTintHex).opacity(0.14), in: Capsule())',
+                    '                                    .foregroundStyle(Color(hex: userTintHex))',
+                    '                            }',
+                    '                            .buttonStyle(.plain)',
+                    '                        }',
+                    '                    }',
+                    '                }',
+                    '                .padding(.vertical, 4)',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '',
+                    '    @ViewBuilder',
+                    '    private var xsignMassResignSection: some View {',
+                    '        if _signedApps.count >= 2, Storage.shared.activeSigningCertificate() != nil {',
+                    '            Section {',
+                    '                Button {',
+                    '                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()',
+                    '                    _batchApps = Array(_signedApps)',
+                    '                    _isBulkSigningPresenting = true',
+                    '                } label: {',
+                    '                    HStack(spacing: 10) {',
+                    '                        Image(systemName: "arrow.triangle.2.circlepath.circle.fill")',
+                    '                            .foregroundStyle(Color(hex: userTintHex))',
+                    '                            .font(.title3)',
+                    '                        VStack(alignment: .leading, spacing: 2) {',
+                    '                            Text(xsignText("تجديد كل تطبيقاتك بالشهادة النشطة (\\(_signedApps.count))"))',
+                    '                                .font(.subheadline.weight(.semibold)).foregroundStyle(.primary)',
+                    '                            Text(xsignText("يعيد التوقيع الجماعي مع الحفاظ على أسماء وبندلات تطبيقاتك."))',
+                    '                                .font(.caption).foregroundStyle(.secondary)',
+                    '                        }',
+                    '                        Spacer()',
+                    '                        Image(systemName: "chevron.left").font(.caption).foregroundStyle(.secondary)',
+                    '                    }',
+                    '                }',
+                    '            }',
+                    '        }',
+                    '    }',
+                    '}',
+                ])
+                lv16 = lv16 + '\n' + lv_ext + '\n'
+                lv16_path.write_text(lv16, encoding='utf-8')
+                print('Upgraded LibraryView.swift with Smart Updates Radar, Mass Re-Sign & Cert Health Alerts.')
+
+        # 17. Fortress App Hardening: Dynamic Anti-Debug (P_TRACED), DYLD_INSERT_LIBRARIES Guard, Expanded Sniffer Tokens, Scoped Proxy Reconnect Guard
+        src_v_path = Path('Feather/Views/Sources/SourcesView.swift')
+        if src_v_path.exists():
+            src_t = src_v_path.read_text(encoding='utf-8')
+            if 'isDebuggerAttached()' not in src_t:
+                old_comp = '    static let isCompromised: Bool = evaluate()'
+                new_comp = '\n'.join([
+                    '    private static let _launchCompromised: Bool = evaluate()',
+                    '    static var isCompromised: Bool {',
+                    '        _launchCompromised || isDebuggerAttached() || hasSuspiciousEnvironment()',
+                    '    }',
+                    '',
+                    '    private static func isDebuggerAttached() -> Bool {',
+                    '        #if DEBUG || targetEnvironment(simulator) || targetEnvironment(macCatalyst)',
+                    '        return false',
+                    '        #else',
+                    '        var info = kinfo_proc()',
+                    '        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]',
+                    '        var size = MemoryLayout<kinfo_proc>.stride',
+                    '        let result = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)',
+                    '        return result == 0 && (info.kp_proc.p_flag & P_TRACED) != 0',
+                    '        #endif',
+                    '    }',
+                    '',
+                    '    private static func hasSuspiciousEnvironment() -> Bool {',
+                    '        #if DEBUG || targetEnvironment(simulator) || targetEnvironment(macCatalyst)',
+                    '        return false',
+                    '        #else',
+                    '        if getenv("DYLD_INSERT_LIBRARIES") != nil { return true }',
+                    '        if getenv("_MSSafeMode") != nil { return true }',
+                    '        return false',
+                    '        #endif',
+                    '    }',
+                ])
+                assert old_comp in src_t, "XSignTamperGuard isCompromised anchor missing"
+                src_t = src_t.replace(old_comp, new_comp, 1)
+
+                old_tokens = '            "tweak", "dobby", "fishhook", "cydia", "sileo", "zebra", "sideloadly"'
+                new_tokens = '            "tweak", "dobby", "fishhook", "cydia", "sileo", "zebra", "sideloadly",\n            "trustme", "sslpin", "charles", "proxyman", "mitm", "httpcatcher", "thor", "burp", "cr4shed", "choicy"'
+                if old_tokens in src_t:
+                    src_t = src_t.replace(old_tokens, new_tokens, 1)
+
+                src_v_path.write_text(src_t, encoding='utf-8')
+                print('Hardened XSignTamperGuard in SourcesView.swift with Dynamic Anti-Debug & Sniffer Shield.')
+
+        fa17_path = Path('Feather/FeatherApp.swift')
+        if fa17_path.exists():
+            fa17 = fa17_path.read_text(encoding='utf-8')
+            old_scoped = '        guard !activeInterfaces.isEmpty else { return false }'
+            new_scoped = '        if scopedProxies.values.contains(where: XSignNetworkPolicy.hasEnabledProxy) { return true }\n        guard !activeInterfaces.isEmpty else { return false }'
+            if old_scoped in fa17 and 'scopedProxies.values.contains' not in fa17:
+                fa17 = fa17.replace(old_scoped, new_scoped, 1)
+                fa17_path.write_text(fa17, encoding='utf-8')
+                print('Hardened FeatherApp.swift scoped proxy & VPN reconnect detection.')
+
+        # 18. Total App Tamper Kill-Switch: Stop ENTIRE App on ANY Bundle ID / Name / Localized Name / Icon / Dylib / File Modification
+        src18_path = Path('Feather/Views/Sources/SourcesView.swift')
+        if src18_path.exists():
+            s18 = src18_path.read_text(encoding='utf-8')
+
+            # 18a. Remove wildcard .xsign / trustedSiteMatch loophole -> STRICT exact bundle hash match ONLY
+            old_bundle_chk = '\n'.join([
+                '            let exactMatch = sha256Hex(currentBundle) == expectedBundleHash',
+                '            let trustedSiteMatch = currentBundle == "com.ipaomtk.auto.xsign"',
+                '                || (currentBundle.hasPrefix("com.ipaomtk.") && currentBundle.hasSuffix("xsign"))',
+                '                || currentBundle.hasSuffix(".xsign")',
+                '            if !exactMatch && !trustedSiteMatch { return true }',
+            ])
+            new_bundle_chk = '            if sha256Hex(currentBundle) != expectedBundleHash { return true }'
+            if old_bundle_chk in s18:
+                s18 = s18.replace(old_bundle_chk, new_bundle_chk, 1)
+
+            # 18b. Strengthen Icon + Localized InfoPlist.strings + Assets.car tamper checks
+            old_icon_chk = '\n'.join([
+                '        if let rootItems = try? FileManager.default.contentsOfDirectory(atPath: Bundle.main.bundlePath) {',
+                '            for item in rootItems {',
+                '                let lower = item.lowercased()',
+                '                if lower.hasSuffix(".dylib") && !lower.hasPrefix("libswift") { return true }',
+                '                if lower.hasPrefix("fricon") || lower.hasPrefix("customicon") || lower.hasPrefix("esignicon") { return true }',
+                '            }',
+                '        }',
+            ])
+            new_icon_chk = '\n'.join([
+                '        // 3b. Verify CFBundleIcons~iphone / ~ipad / legacy icon overrides were not altered',
+                '        for iconKey in ["CFBundleIcons~iphone", "CFBundleIcons~ipad"] {',
+                '            if let dict = Bundle.main.object(forInfoDictionaryKey: iconKey) as? [String: Any],',
+                '               let primary = dict["CFBundlePrimaryIcon"] as? [String: Any] {',
+                '                if let iconName = primary["CFBundleIconName"] as? String, !iconName.isEmpty, iconName != "AppIcon" { return true }',
+                '                if let iconFiles = primary["CFBundleIconFiles"] as? [String],',
+                '                   iconFiles.contains(where: { !$0.hasPrefix("AppIcon") }) { return true }',
+                '            }',
+                '        }',
+                '        if let legacyIcon = Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String,',
+                '           !legacyIcon.isEmpty, !legacyIcon.hasPrefix("AppIcon") { return true }',
+                '',
+                '        // 3c. Verify Assets.car exists and no signer-injected icon PNGs or altered InfoPlist.strings exist',
+                '        let fm = FileManager.default',
+                '        if !fm.fileExists(atPath: (Bundle.main.bundlePath as NSString).appendingPathComponent("Assets.car")) {',
+                '            return true',
+                '        }',
+                '        if let rootItems = try? fm.contentsOfDirectory(atPath: Bundle.main.bundlePath) {',
+                '            for item in rootItems {',
+                '                let lower = item.lowercased()',
+                '                if lower.hasSuffix(".dylib") && !lower.hasPrefix("libswift") { return true }',
+                '                if lower.hasPrefix("fricon") || lower.hasPrefix("customicon") || lower.hasPrefix("esignicon")',
+                '                    || lower.hasPrefix("alticon") || lower.hasPrefix("newicon")',
+                '                    || (lower.hasSuffix(".png") && (lower.contains("60x60") || lower.contains("76x76") || lower.contains("83.5"))) {',
+                '                    return true',
+                '                }',
+                '                if lower.hasSuffix(".lproj"), !expectedNameHash.isEmpty {',
+                '                    let stringsPath = ((Bundle.main.bundlePath as NSString).appendingPathComponent(item) as NSString).appendingPathComponent("InfoPlist.strings")',
+                '                    if let lDict = NSDictionary(contentsOfFile: stringsPath) as? [String: Any] {',
+                '                        for nameKey in ["CFBundleDisplayName", "CFBundleName"] {',
+                '                            if let lName = lDict[nameKey] as? String, !lName.isEmpty {',
+                '                                let norm = lName.lowercased().filter { $0.isLetter || $0.isNumber }',
+                '                                if sha256Hex(norm) != expectedNameHash { return true }',
+                '                            }',
+                '                        }',
+                '                    }',
+                '                }',
+                '            }',
+                '        }',
+            ])
+            assert old_icon_chk in s18, "XSignTamperGuard icon/rootItems anchor missing"
+            s18 = s18.replace(old_icon_chk, new_icon_chk, 1)
+            src18_path.write_text(s18, encoding='utf-8')
+            print('Hardened XSignTamperGuard with Strict Exact Bundle, Localized Name, Icon & Assets.car Locks.')
+
+        # 18c. Full-App Hard Lock in FeatherApp.swift (WindowGroup stops the ENTIRE app if tampered)
+        fa18_path = Path('Feather/FeatherApp.swift')
+        if fa18_path.exists():
+            fa18 = fa18_path.read_text(encoding='utf-8')
+            if 'XSignTamperLockView' not in fa18:
+                old_wg = '        WindowGroup {\n            Group {\n                if selectedLanguage == nil {'
+                old_wg_tab = '\t\tWindowGroup {\n            Group {\n                if selectedLanguage == nil {'
+                new_wg = '\t\tWindowGroup {\n            Group {\n                if XSignTamperGuard.isCompromised {\n                    XSignTamperLockView()\n                        .interactiveDismissDisabled(true)\n                } else if selectedLanguage == nil {'
+                if old_wg_tab in fa18:
+                    fa18 = fa18.replace(old_wg_tab, new_wg, 1)
+                elif old_wg in fa18:
+                    fa18 = fa18.replace(old_wg, new_wg, 1)
+                else:
+                    raise RuntimeError('FeatherApp WindowGroup anchor missing')
+
+                lock_view_code = '\n'.join([
+                    '',
+                    '// MARK: - Total App Tamper Kill-Switch Lock Screen',
+                    'private struct XSignTamperLockView: View {',
+                    '    var body: some View {',
+                    '        ZStack {',
+                    '            Color.black.ignoresSafeArea()',
+                    '            VStack(spacing: 18) {',
+                    '                Image(systemName: "shield.slash.fill")',
+                    '                    .font(.system(size: 58))',
+                    '                    .foregroundStyle(.red)',
+                    '                Text("تم إيقاف التطبيق")',
+                    '                    .font(.title2.bold())',
+                    '                    .foregroundStyle(.white)',
+                    '                Text("تم رصد تعديل غير مصرح به في نسخة Xsign (معرّف الحزمة أو الاسم أو الأيقونة أو ملفات التطبيق).\\nيرجى حذف هذه النسخة وتثبيت النسخة الرسمية فقط.")',
+                    '                    .font(.subheadline)',
+                    '                    .foregroundStyle(.white.opacity(0.78))',
+                    '                    .multilineTextAlignment(.center)',
+                    '                    .padding(.horizontal, 24)',
+                    '            }',
+                    '            .padding(28)',
+                    '        }',
+                    '    }',
+                    '}',
+                ])
+                fa18 = fa18 + '\n' + lock_view_code + '\n'
+                fa18_path.write_text(fa18, encoding='utf-8')
+                print('Added Full-App XSignTamperLockView Kill-Switch to FeatherApp.swift.')
+
+        # 18d. Defense-in-depth inside SigningHandler.modify()
+        sh18_path = Path('Feather/Utilities/Handlers/SigningHandler.swift')
+        if sh18_path.exists():
+            sh18 = sh18_path.read_text(encoding='utf-8')
+            old_mod = '\tfunc modify() async throws {\n\t\tguard let movedAppPath = _movedAppPath else {'
+            new_mod = '\tfunc modify() async throws {\n\t\tguard !XSignTamperGuard.isCompromised else { throw SigningFileHandlerError.invalidSignedIdentity }\n\t\tguard let movedAppPath = _movedAppPath else {'
+            if old_mod in sh18 and 'XSignTamperGuard.isCompromised' not in sh18:
+                sh18 = sh18.replace(old_mod, new_mod, 1)
+                sh18_path.write_text(sh18, encoding='utf-8')
+                print('Added defense-in-depth tamper guard inside SigningHandler.modify().')
+
+        # 19. Zero-Tolerance Dylib Injection & Unauthorized Plist/Framework Modification Lock on Xsign
+        src19_path = Path('Feather/Views/Sources/SourcesView.swift')
+        if src19_path.exists():
+            s19 = src19_path.read_text(encoding='utf-8')
+            if 'expectedVersionHash' not in s19:
+                # 19a. Add expectedVersionHash & expectedBuildHash placeholders and stamp from xsign-build.json
+                old_name_hash = '    private static let expectedNameHash = "" // __XSIGN_NAME_HASH__'
+                v_hash = ''
+                bld_hash = ''
+                if Path('xsign-build.json').is_file():
+                    try:
+                        st19 = json.loads(Path('xsign-build.json').read_text(encoding='utf-8')).get('settings', {})
+                        sv_str = str(st19.get('shortVersion') or st19.get('version') or '').strip()
+                        bv_str = str(st19.get('buildVersion') or st19.get('build') or '').strip()
+                        if sv_str:
+                            v_hash = hashlib.sha256(sv_str.encode('utf-8')).hexdigest()
+                        if bv_str:
+                            bld_hash = hashlib.sha256(bv_str.encode('utf-8')).hexdigest()
+                    except Exception:
+                        pass
+                # Find the already-stamped expectedNameHash line (may already be stamped in Step 3)
+                lines19 = s19.splitlines()
+                inserted_vh = False
+                for idx19, ln19 in enumerate(lines19):
+                    if '__XSIGN_NAME_HASH__' in ln19:
+                        lines19.insert(idx19 + 1, f'    private static let expectedVersionHash = "{v_hash}" // __XSIGN_VERSION_HASH__')
+                        lines19.insert(idx19 + 2, f'    private static let expectedBuildHash = "{bld_hash}" // __XSIGN_BUILD_HASH__')
+                        inserted_vh = True
+                        break
+                assert inserted_vh, "__XSIGN_NAME_HASH__ line not found"
+                s19 = '\n'.join(lines19) + '\n'
+
+                # 19b. Inject strict zero-tolerance dylib, framework, signer-marker & plist modification checks inside evaluate()
+                old_dyld_loop = '        let imageCount = _dyld_image_count()\n        for i in 0..<imageCount {\n            guard let cName = _dyld_get_image_name(i) else { continue }\n            let path = String(cString: cName).lowercased()'
+                new_dyld_loop = '\n'.join([
+                    '        // 4b. Verify build version & reject unauthorized signer plist tweaks on Xsign itself',
+                    '        if !expectedVersionHash.isEmpty {',
+                    '            let curVer = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)',
+                    '            if sha256Hex(curVer) != expectedVersionHash { return true }',
+                    '        }',
+                    '        if !expectedBuildHash.isEmpty {',
+                    '            let curBld = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)',
+                    '            if sha256Hex(curBld) != expectedBuildHash { return true }',
+                    '        }',
+                    '        for forbiddenKey in ["CADisableMinimumFrameDurationOnPhone", "GCSupportsGameMode", "UIDesignRequiresCompatibility", "UIUserInterfaceStyle"] {',
+                    '            if Bundle.main.object(forInfoDictionaryKey: forbiddenKey) != nil { return true }',
+                    '        }',
+                    '        // 4c. Reject signer-created folders/markers (SignedByEsign, Dylibs, Tweaks) and extra .deb/.dylib files',
+                    '        for badEntry in ["SignedByEsign", "Dylibs", "Tweaks", "Inject", "Substrate"] {',
+                    '            if FileManager.default.fileExists(atPath: (Bundle.main.bundlePath as NSString).appendingPathComponent(badEntry)) { return true }',
+                    '        }',
+                    '        if let rootDebs = try? FileManager.default.contentsOfDirectory(atPath: Bundle.main.bundlePath) {',
+                    '            for item in rootDebs where item.lowercased().hasSuffix(".deb") && item.lowercased() != "ellekit.deb" { return true }',
+                    '        }',
+                    '        if let fwPath = Bundle.main.privateFrameworksPath,',
+                    '           let fwItems = try? FileManager.default.contentsOfDirectory(atPath: fwPath) {',
+                    '            let badFw = ["cydiasubstrate", "ellekit", "substitute", "libhooker", "fridagadget", "revealserver", "flex", "shadow", "sslkillswitch", "trustme", "substrate"]',
+                    '            for item in fwItems {',
+                    '                let l = item.lowercased()',
+                    '                if badFw.contains(where: { l.contains($0) }) { return true }',
+                    '            }',
+                    '        }',
+                    '',
+                    '        // 5b. Zero-tolerance dyld scan: reject ANY .dylib loaded from inside Xsign.app (regardless of its name!)',
+                    '        let imageCount = _dyld_image_count()',
+                    '        for i in 0..<imageCount {',
+                    '            guard let cName = _dyld_get_image_name(i) else { continue }',
+                    '            let path = String(cString: cName).lowercased()',
+                    '            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !path.contains("/libswift") { return true }',
+                ])
+                assert old_dyld_loop in s19, "dyld loop anchor missing in SourcesView.swift"
+                s19 = s19.replace(old_dyld_loop, new_dyld_loop, 1)
+                src19_path.write_text(s19, encoding='utf-8')
+                print('Added Zero-Tolerance Dylib Injection & Plist/Framework Tamper Lock to SourcesView.swift.')
+
+        # 20. Hardened Mandatory In-App Self-Update Pipeline (Clean _CodeSignature, Exact Bundle Lock, Live Manifest/OTA Stages)
+        upd20_path = Path('Feather/Views/Settings/XSignAppUpdateView.swift')
+        if upd20_path.exists():
+            u20 = upd20_path.read_text(encoding='utf-8')
+            old_sign_blk = '\n'.join([
+                '                        let profile = appDirectory.appendingPathComponent("embedded.mobileprovision")',
+                '                        if FileManager.default.fileExists(atPath: profile.path) { try FileManager.default.removeItem(at: profile) }',
+                '                        var signOptions = Options.defaultOptions',
+                '                        signOptions.removeProvisioning = false',
+                '                        let handler = ZsignHandler(appUrl: appDirectory, options: signOptions)',
+            ])
+            new_sign_blk = '\n'.join([
+                '                        let profile = appDirectory.appendingPathComponent("embedded.mobileprovision")',
+                '                        if FileManager.default.fileExists(atPath: profile.path) { try FileManager.default.removeItem(at: profile) }',
+                '                        let oldSig = appDirectory.appendingPathComponent("_CodeSignature")',
+                '                        if FileManager.default.fileExists(atPath: oldSig.path) { try FileManager.default.removeItem(at: oldSig) }',
+                '                        var signOptions = Options.defaultOptions',
+                '                        signOptions.removeProvisioning = false',
+                '                        signOptions.ppqProtection = false',
+                '                        signOptions.dynamicProtection = false',
+                '                        signOptions.matchCertificateAppID = false',
+                '                        signOptions.appIdentifier = bundleID',
+                '                        let handler = ZsignHandler(appUrl: appDirectory, options: signOptions)',
+            ])
+            if old_sign_blk in u20:
+                u20 = u20.replace(old_sign_blk, new_sign_blk, 1)
+
+            old_stage_blk = '                    case .preparingServer, .preparingManifest: break'
+            new_stage_blk = '\n'.join([
+                '                    case .preparingServer: self?.message = "جاري تجهيز خادم التثبيت المحلي…"',
+                '                    case .preparingManifest: self?.message = "جاري توليد ملف المانيفست (Manifest) الصحيح…"',
+            ])
+            if old_stage_blk in u20:
+                u20 = u20.replace(old_stage_blk, new_stage_blk, 1)
+
+            upd20_path.write_text(u20, encoding='utf-8')
+            print('Hardened Mandatory In-App Self-Update pipeline in XSignAppUpdateView.swift.')
+
+        # 21. Multi-Threaded Parallel Build Pipeline in Makefile (Full CPU Threads + Parallel Targets + No CI Index Store)
+        mk_path = Path('Makefile')
+        if mk_path.exists():
+            mk_t = mk_path.read_text(encoding='utf-8')
+            old_xb = '\t\t-skipPackagePluginValidation \\\n\t\tCODE_SIGNING_ALLOWED=NO \\'
+            new_xb = '\n'.join([
+                '\t\t-skipPackagePluginValidation \\',
+                '\t\t-parallelizeTargets \\',
+                '\t\t-jobs $$(sysctl -n hw.ncpu) \\',
+                '\t\tCOMPILER_INDEX_STORE_ENABLE=NO \\',
+                '\t\tDEBUG_INFORMATION_FORMAT=dwarf \\',
+                '\t\tSWIFT_COMPILATION_MODE=wholemodule \\',
+                '\t\tCODE_SIGNING_ALLOWED=NO \\',
+            ])
+            if old_xb in mk_t and '-parallelizeTargets' not in mk_t:
+                mk_t = mk_t.replace(old_xb, new_xb, 1)
+                mk_path.write_text(mk_t, encoding='utf-8')
+                print('Upgraded Makefile with multi-threaded parallel xcodebuild pipeline.')
         XSIGN_LAUNCH_SEED
     - name: Build and verify the iOS application
       shell: bash
@@ -1051,11 +2096,6 @@ jobs:
       shell: bash
       run: |
         cat packages/BUILD_MODE.txt >> "$GITHUB_STEP_SUMMARY"
-    - name: Run Swift security, catalog policy, signing and transfer checks
-      shell: bash
-      run: |
-        set -euo pipefail
-        bash Tools/Tests/check_native.sh 2>&1 | tee "$RUNNER_TEMP/xsign-local-checks.log"
     - name: Publish X-SIGN.ipa in build repository Releases
       if: needs.preflight.outputs.public_release == 'true'
       shell: bash

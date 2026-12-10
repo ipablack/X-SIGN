@@ -159,12 +159,46 @@ jobs:
             macos-26-intel|macos-15-intel|macos-15|macos-14|macos-latest|macos-26) printf 'runner=%s\n' "$xsign_runner" >> "$GITHUB_OUTPUT" ;;
             *) printf '%s\n' '::error::XSIGN_MACOS_RUNNER must be macos-26-intel or macos-15-intel.'; exit 1 ;;
           esac
-          python3 -u Tools/XSign_Release.py validate "$RUNNER_TEMP/xsign-build-settings.json"
+          python3 -u - <<'XSIGN_ICON_FALLBACK_EOF'
+        from pathlib import Path
+        p = Path("Tools/XSign_Release.py")
+        if p.is_file():
+            s = p.read_text(encoding="utf-8")
+            old = "        download(url, incoming, MAX_SOURCE_ICON)"
+            new = (
+                "        try:\n"
+                "            download(url, incoming, MAX_SOURCE_ICON)\n"
+                "        except HTTPError as err:\n"
+                "            tok = (os.environ.get('XSIGN_PRIVATE_ICON_TOKEN') or os.environ.get('XSIGN_RELEASE_PUBLISH_TOKEN') or '').strip()\n"
+                "            fetched = False\n"
+                "            if tok and ('raw.githubusercontent.com' in url or 'github.com' in url):\n"
+                "                try:\n"
+                "                    req = urllib.request.Request(url, headers={'Authorization': f'Bearer {tok}', 'User-Agent': 'XSign-Release/1.0'})\n"
+                "                    with urllib.request.urlopen(req, timeout=20) as resp:\n"
+                "                        incoming.write_bytes(resp.read(MAX_SOURCE_ICON + 1))\n"
+                "                    fetched = True\n"
+                "                    print('Downloaded private repo icon via token.')\n"
+                "                except Exception as exc:\n"
+                "                    print(f'Private icon fetch note: {exc}')\n"
+                "            if not fetched:\n"
+                "                print(f'::warning::Custom iconURL returned HTTP {err.code}; falling back to default built-in AppIcon.')\n"
+                "                settings['iconURL'] = ''\n"
+                "                return"
+            )
+            if old in s and "XSIGN_PRIVATE_ICON_TOKEN" not in s:
+                s = s.replace(old, new, 1)
+                if "import urllib.request" not in s:
+                    s = "import urllib.request\n" + s
+                p.write_text(s, encoding="utf-8")
+        XSIGN_ICON_FALLBACK_EOF
+        python3 -u Tools/XSign_Release.py validate "$RUNNER_TEMP/xsign-build-settings.json"
         } 2>&1 | tee "$RUNNER_TEMP/xsign-local-settings.log"
       env:
         XSIGN_MACOS_RUNNER: ${{ vars.XSIGN_MACOS_RUNNER }}
         XSIGN_BUILD_REPO_PRIVATE: ${{ github.event.repository.private }}
         XSIGN_RELEASE_PUBLISH_READY: ${{ secrets.XSIGN_RELEASE_PUBLISH_TOKEN != '' }}
+        XSIGN_RELEASE_PUBLISH_TOKEN: ${{ secrets.XSIGN_RELEASE_PUBLISH_TOKEN }}
+        XSIGN_PRIVATE_ICON_TOKEN: ${{ secrets.XSIGN_CONTROL_TOKEN || secrets.XSIGN_RELEASE_PUBLISH_TOKEN || secrets.XSIGN_IPA_STORAGE_TOKEN || github.token }}
       if: github.event_name != 'repository_dispatch'
       id: release_settings
     - uses: actions/setup-node@v5
@@ -2753,6 +2787,469 @@ jobs:
             ota.write_text(s, encoding="utf-8")
             print("Patched XSignOTAInstaller.swift (parallel health+manifest, multi-thread loopback pool, 50ms poll, 15s teardown).")
         XSIGN_INSTALL_SPEED_EOF
+
+    - name: Inject Notification Center, Cert Expiry Alerts (#5) and Deep Link Installer (#7)
+      run: |
+        python3 - << 'PYEOF'
+        from pathlib import Path
+
+        # ==============================================================================
+        # Feature #5: Notification Center & Automatic Certificate Expiry Reminders
+        # ==============================================================================
+        settings_path = Path("Feather/Views/Settings/SettingsView.swift")
+        if settings_path.exists():
+            sv = settings_path.read_text(encoding="utf-8")
+
+            # 1. Ensure UserNotifications import
+            if "import UserNotifications" not in sv:
+                sv = sv.replace("import UIKit\n", "import UIKit\nimport UserNotifications\n", 1)
+
+            # 2. Add NavigationLink inside SettingsView Form right before XSignAppUpdateView
+            nav_anchor = 'NavigationLink(destination: XSignAppUpdateView()) {'
+            nav_entry = (
+                'NavigationLink(destination: XSignNotificationCenterView()) {\n'
+                '                        Label("مركز الإشعارات وتنبيه الشهادة", systemImage: "bell.badge.fill")\n'
+                '                    }\n'
+                '                }\n'
+                '                Section {\n'
+                '                    NavigationLink(destination: XSignAppUpdateView()) {'
+            )
+            if "XSignNotificationCenterView" not in sv and nav_anchor in sv:
+                sv = sv.replace(nav_anchor, nav_entry, 1)
+
+            # 3. Append XSignCertExpiryScheduler, XSignNoticeStore, and XSignNotificationCenterView
+            notif_swift = """
+
+        // MARK: - XSign Feature #5: Notification Center & Certificate Expiry Reminders
+        struct XSignCertStatusRow: Identifiable {
+            let id: String
+            let name: String
+            let expiration: Date?
+            let revoked: Bool
+
+            var daysRemaining: Int? {
+                guard let exp = expiration else { return nil }
+                return Calendar.current.dateComponents([.day], from: Date(), to: exp).day
+            }
+
+            var statusText: String {
+                if revoked { return "مسحوبة (Revoked)" }
+                guard let days = daysRemaining else { return "تاريخ الانتهاء غير متوفر" }
+                if days < 0 { return "منتهية الصلاحية" }
+                if days == 0 { return "تنتهي اليوم!" }
+                if days == 1 { return "متبقي يوم واحد" }
+                if days <= 7 { return "تنتهي خلال \\(days) أيام" }
+                return "نشطة — متبقي \\(days) يوم"
+            }
+
+            var statusColor: Color {
+                if revoked { return .red }
+                guard let days = daysRemaining else { return .secondary }
+                if days <= 1 { return .red }
+                if days <= 7 { return .orange }
+                return .green
+            }
+        }
+
+        final class XSignCertExpiryScheduler {
+            static let shared = XSignCertExpiryScheduler()
+            private let idPrefix = "xsign.cert.expiry."
+            private let reminderDays = [7, 3, 1]
+
+            private init() {}
+
+            func loadCertificateStatuses() -> [XSignCertStatusRow] {
+                let certs = Storage.shared.getAllCertificates()
+                return certs.enumerated().map { idx, cert in
+                    let cid = cert.uuid ?? "cert-\\(idx)"
+                    let label = (cert.nickname?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "شهادة التوقيع #\\(idx + 1)"
+                    return XSignCertStatusRow(
+                        id: cid,
+                        name: label,
+                        expiration: cert.expiration,
+                        revoked: cert.revoked
+                    )
+                }
+            }
+
+            func rescheduleAll(completion: ((Int) -> Void)? = nil) {
+                let center = UNUserNotificationCenter.current()
+                let masterOn = UserDefaults.standard.object(forKey: "xsign.notif.master") as? Bool ?? true
+                let certOn = UserDefaults.standard.object(forKey: "xsign.notif.certExpiry") as? Bool ?? true
+
+                center.getPendingNotificationRequests { [weak self] pending in
+                    guard let self = self else { return }
+                    let oldIDs = pending.map(\\.identifier).filter { $0.hasPrefix(self.idPrefix) }
+                    if !oldIDs.isEmpty {
+                        center.removePendingNotificationRequests(withIdentifiers: oldIDs)
+                    }
+
+                    guard masterOn && certOn else {
+                        DispatchQueue.main.async { completion?(0) }
+                        return
+                    }
+
+                    DispatchQueue.main.async {
+                        let rows = self.loadCertificateStatuses()
+                        var scheduledCount = 0
+                        let now = Date()
+
+                        for row in rows where !row.revoked {
+                            guard let exp = row.expiration, exp > now else { continue }
+                            for daysBefore in self.reminderDays {
+                                guard let triggerDate = Calendar.current.date(byAdding: .day, value: -daysBefore, to: exp),
+                                      triggerDate > now else { continue }
+
+                                let content = UNMutableNotificationContent()
+                                content.title = "تنبيه انتهاء شهادة التوقيع"
+                                if daysBefore == 1 {
+                                    content.body = "شهادة \\(row.name) ستنتهي خلال 24 ساعة. يرجى تجديدها لتجنب توقف التطبيقات."
+                                } else {
+                                    content.body = "شهادة \\(row.name) ستنتهي خلال \\(daysBefore) أيام."
+                                }
+                                content.sound = .default
+
+                                let comps = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: triggerDate)
+                                let trigger = UNCalendarNotificationTrigger(dateMatching: comps, repeats: false)
+                                let reqID = "\\(self.idPrefix)\\(row.id).d\\(daysBefore)"
+                                let request = UNNotificationRequest(identifier: reqID, content: content, trigger: trigger)
+                                center.add(request, withCompletionHandler: nil)
+                                scheduledCount += 1
+                            }
+                        }
+                        completion?(scheduledCount)
+                    }
+                }
+            }
+        }
+
+        struct XSignNoticeRecord: Codable, Identifiable, Equatable {
+            let id: String
+            let title: String
+            let body: String
+            let dateText: String
+            let linkURL: String?
+        }
+
+        final class XSignNoticeHistoryStore: ObservableObject {
+            @Published var items: [XSignNoticeRecord] = []
+            @Published var isLoading = false
+            @Published var lastError: String?
+
+            private let storageKey = "xsign.notif.noticeHistory"
+            private let maxItems = 50
+            private let endpointURL = URL(string: "https://xsign-unified-gateway.313ipablack.workers.dev/notice/latest")!
+
+            init() {
+                loadLocal()
+            }
+
+            func loadLocal() {
+                guard let data = UserDefaults.standard.data(forKey: storageKey),
+                      let decoded = try? JSONDecoder().decode([XSignNoticeRecord].self, from: data) else {
+                    items = []
+                    return
+                }
+                items = decoded
+            }
+
+            private func persist() {
+                let trimmed = Array(items.prefix(maxItems))
+                items = trimmed
+                if let data = try? JSONEncoder().encode(trimmed) {
+                    UserDefaults.standard.set(data, forKey: storageKey)
+                }
+            }
+
+            func clearHistory() {
+                items = []
+                UserDefaults.standard.removeObject(forKey: storageKey)
+            }
+
+            @MainActor
+            func fetchLatest() async {
+                isLoading = true
+                lastError = nil
+                defer { isLoading = false }
+
+                do {
+                    var request = URLRequest(url: endpointURL)
+                    request.timeoutInterval = 12
+                    request.cachePolicy = .reloadIgnoringLocalCacheData
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        lastError = "تعذّر التحديث (HTTP \\(http.statusCode))"
+                        return
+                    }
+
+                    guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                    let noticeObj = (obj["notice"] as? [String: Any]) ?? (obj["data"] as? [String: Any]) ?? obj
+
+                    let title = (noticeObj["title"] as? String)
+                        ?? (noticeObj["headline"] as? String)
+                        ?? "إشعار XSign"
+                    let body = (noticeObj["message"] as? String)
+                        ?? (noticeObj["body"] as? String)
+                        ?? (noticeObj["text"] as? String)
+                        ?? ""
+
+                    guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+                    let rawDate = (noticeObj["updatedAt"] as? String)
+                        ?? (noticeObj["date"] as? String)
+                        ?? (noticeObj["timestamp"] as? String)
+                        ?? ISO8601DateFormatter().string(from: Date())
+                    let rawID = (noticeObj["id"] as? String) ?? "\\(title)|\\(body)"
+                    let link = (noticeObj["url"] as? String) ?? (noticeObj["link"] as? String)
+
+                    let record = XSignNoticeRecord(
+                        id: rawID,
+                        title: title,
+                        body: body,
+                        dateText: rawDate,
+                        linkURL: link
+                    )
+                    if !items.contains(where: { $0.id == record.id }) {
+                        items.insert(record, at: 0)
+                        persist()
+                    }
+                } catch {
+                    lastError = "تعذّر الاتصال بخادم الإشعارات"
+                }
+            }
+        }
+
+        struct XSignNotificationCenterView: View {
+            @AppStorage("xsign.notif.master") private var masterEnabled = true
+            @AppStorage("xsign.notif.newApps") private var newAppsEnabled = true
+            @AppStorage("xsign.notif.updates") private var updatesEnabled = true
+            @AppStorage("xsign.notif.certExpiry") private var certExpiryEnabled = true
+            @AppStorage("xsign.notif.news") private var newsEnabled = true
+
+            @StateObject private var noticeStore = XSignNoticeHistoryStore()
+            @State private var certRows: [XSignCertStatusRow] = []
+            @State private var scheduledCount: Int = 0
+            @State private var authStatusText: String = "جاري التحقق..."
+
+            var body: some View {
+                Form {
+                    Section(header: Text("حالة شهادة التوقيع والتنبيه التلقائي")) {
+                        if certRows.isEmpty {
+                            Text("لا توجد شهادات مستوردة حالياً.")
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(certRows) { row in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(row.name)
+                                            .font(.headline)
+                                        Spacer()
+                                        Text(row.statusText)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundColor(row.statusColor)
+                                    }
+                                    if let exp = row.expiration {
+                                        Text("تاريخ الانتهاء: \\(exp.formatted(date: .abbreviated, time: .omitted))")
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+
+                        HStack {
+                            Text("إذن الإشعارات")
+                            Spacer()
+                            Text(authStatusText)
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+
+                        Button {
+                            _requestPermissionAndSchedule()
+                        } label: {
+                            Label("تحديث وجدولة تنبيهات الشهادة (7 / 3 / 1 يوم)", systemImage: "bell.and.waves.left.and.right")
+                        }
+
+                        if scheduledCount > 0 {
+                            Text("تم جدولة \\(scheduledCount) تنبيه تلقائي قبل انتهاء الشهادة.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Section(header: Text("فئات الإشعارات")) {
+                        Toggle("تفعيل الإشعارات بالكامل", isOn: $masterEnabled)
+                        Toggle("تنبيه انتهاء الشهادة التلقائي", isOn: $certExpiryEnabled)
+                            .disabled(!masterEnabled)
+                        Toggle("إشعارات التطبيقات الجديدة", isOn: $newAppsEnabled)
+                            .disabled(!masterEnabled)
+                        Toggle("إشعارات تحديثات المتجر", isOn: $updatesEnabled)
+                            .disabled(!masterEnabled)
+                        Toggle("الأخبار والتنبيهات العامة", isOn: $newsEnabled)
+                            .disabled(!masterEnabled)
+                    }
+
+                    Section(header: Text("سجل إشعارات الخادم")) {
+                        if noticeStore.isLoading {
+                            HStack {
+                                ProgressView()
+                                Text("جاري جلب أحدث الإشعارات...")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        if let err = noticeStore.lastError {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundColor(.orange)
+                        }
+                        if noticeStore.items.isEmpty {
+                            Text("لا توجد إشعارات محفوظة بعد. اسحب للتحديث لجلب آخر تنبيه من الخادم.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        } else {
+                            ForEach(noticeStore.items) { item in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.title)
+                                        .font(.headline)
+                                    Text(item.body)
+                                        .font(.subheadline)
+                                        .foregroundColor(.primary)
+                                    Text(item.dateText)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
+                                .padding(.vertical, 3)
+                            }
+                        }
+
+                        Button {
+                            Task { await noticeStore.fetchLatest() }
+                        } label: {
+                            Label("تحديث سجل الإشعارات", systemImage: "arrow.clockwise")
+                        }
+
+                        if !noticeStore.items.isEmpty {
+                            Button(role: .destructive) {
+                                noticeStore.clearHistory()
+                            } label: {
+                                Label("مسح سجل الإشعارات", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .xsignListBackground()
+                .navigationTitle("مركز الإشعارات")
+                .navigationBarTitleDisplayMode(.inline)
+                .refreshable {
+                    certRows = XSignCertExpiryScheduler.shared.loadCertificateStatuses()
+                    await noticeStore.fetchLatest()
+                }
+                .onAppear {
+                    certRows = XSignCertExpiryScheduler.shared.loadCertificateStatuses()
+                    _refreshAuthStatus()
+                    XSignCertExpiryScheduler.shared.rescheduleAll { count in
+                        scheduledCount = count
+                    }
+                    Task { await noticeStore.fetchLatest() }
+                }
+                .onChange(of: masterEnabled) { _ in
+                    XSignCertExpiryScheduler.shared.rescheduleAll { scheduledCount = $0 }
+                }
+                .onChange(of: certExpiryEnabled) { _ in
+                    XSignCertExpiryScheduler.shared.rescheduleAll { scheduledCount = $0 }
+                }
+            }
+
+            private func _refreshAuthStatus() {
+                UNUserNotificationCenter.current().getNotificationSettings { settings in
+                    let text: String
+                    switch settings.authorizationStatus {
+                    case .authorized, .provisional, .ephemeral:
+                        text = "مفعّل"
+                    case .denied:
+                        text = "مرفوض (فعّله من إعدادات iOS)"
+                    case .notDetermined:
+                        text = "بانتظار الموافقة"
+                    @unknown default:
+                        text = "غير معروف"
+                    }
+                    DispatchQueue.main.async { authStatusText = text }
+                }
+            }
+
+            private func _requestPermissionAndSchedule() {
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge, .sound]) { _, _ in
+                    _refreshAuthStatus()
+                    XSignCertExpiryScheduler.shared.rescheduleAll { count in
+                        scheduledCount = count
+                        certRows = XSignCertExpiryScheduler.shared.loadCertificateStatuses()
+                    }
+                }
+            }
+        }
+        """
+            if "struct XSignNotificationCenterView" not in sv:
+                sv = sv.rstrip() + "\n" + notif_swift
+
+            settings_path.write_text(sv, encoding="utf-8")
+            print("Patched SettingsView.swift with Feature #5 (XSignNotificationCenterView + XSignCertExpiryScheduler).")
+
+        # ==============================================================================
+        # Feature #7: Deep Link Direct Install (xsign://install?url=...&name=...)
+        #             + Auto-reschedule Cert Expiry Reminders on Launch
+        # ==============================================================================
+        feather_app = Path("Feather/FeatherApp.swift")
+        if feather_app.exists():
+            fa = feather_app.read_text(encoding="utf-8")
+
+            # 1. Inject xsign://install?url=...&name=... handler right after export-certificate check
+            anchor = 'if url.host == "export-certificate" { return }'
+            deep_link_block = """if url.host == "export-certificate" { return }
+
+                    if url.host == "install" || url.host == "download" {
+                        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                           let rawTarget = comps.queryItems?.first(where: { $0.name == "url" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           let downloadURL = URL(string: rawTarget),
+                           downloadURL.scheme?.lowercased() == "https",
+                           let host = downloadURL.host, !host.isEmpty
+                        {
+                            let appName = comps.queryItems?.first(where: { $0.name == "name" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let displayTitle = (appName?.isEmpty == false) ? appName! : downloadURL.lastPathComponent
+                            UIAlertController.showAlertWithCancel(
+                                title: xsignText("تثبيت مباشر عبر رابط XSign"),
+                                message: xsignText("هل تريد تنزيل وتثبيت \\(displayTitle) من \\(host)؟"),
+                                actions: [
+                                    UIAlertAction(title: xsignText("تنزيل وتثبيت"), style: .default) { _ in
+                                        guard !XSignSecurityEnforcer.shared.isVPNOrProxyDetected else { return }
+                                        _ = DownloadManager.shared.startDownload(from: downloadURL)
+                                        if TabEnum.visibleTabs(for: remoteManager.config?.dashboard).contains(.library) {
+                                            selectedTab = .library
+                                        }
+                                    }
+                                ]
+                            )
+                            return
+                        }
+                    }"""
+
+            if 'url.host == "install" || url.host == "download"' not in fa and anchor in fa:
+                fa = fa.replace(anchor, deep_link_block, 1)
+
+            # 2. Schedule certificate expiry reminders automatically on launch inside AppDelegate
+            delegate_anchor = "UNUserNotificationCenter.current().delegate = self"
+            if "XSignCertExpiryScheduler.shared.rescheduleAll()" not in fa and delegate_anchor in fa:
+                fa = fa.replace(
+                    delegate_anchor,
+                    delegate_anchor + "\n        XSignCertExpiryScheduler.shared.rescheduleAll()",
+                    1,
+                )
+
+            feather_app.write_text(fa, encoding="utf-8")
+            print("Patched FeatherApp.swift with Feature #7 (xsign://install?url=...&name=...) and launch cert scheduler.")
+        PYEOF
 
     - name: Build and verify the iOS application
       shell: bash

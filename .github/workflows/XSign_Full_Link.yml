@@ -1115,7 +1115,7 @@ jobs:
                     '            }',
                     '        }',
                     '        .sheet(isPresented: $showUpdateSheet) {',
-                    '            NavigationStack { XSignAppUpdateView() }',
+                    '            NavigationView { XSignAppUpdateView() }.navigationViewStyle(.stack)',
                     '        }',
                     '        .onReceive(remote.$config',
                 ])

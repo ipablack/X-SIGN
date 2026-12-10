@@ -129,6 +129,9 @@ jobs:
         XSIGN_RELEASE_PUBLISH_READY: ${{ secrets.XSIGN_RELEASE_PUBLISH_TOKEN != '' }}
       if: github.event_name != 'repository_dispatch'
       id: release_settings
+    - uses: actions/setup-node@v5
+      with:
+        node-version: '22'
       if: github.event_name == 'workflow_dispatch'
     - name: Install locked Studio dependencies
       working-directory: Tools/StudioSource
@@ -219,9 +222,6 @@ jobs:
     - uses: actions/setup-python@v6
       with:
         python-version: '3.12'
-    - uses: actions/setup-node@v5
-      with:
-        node-version: '22'
     - uses: actions/download-artifact@v7
       with:
         name: XSign-build-inputs

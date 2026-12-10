@@ -105,6 +105,44 @@ jobs:
         XSIGN_IPA_STORAGE_TOKEN: ${{ secrets.XSIGN_IPA_STORAGE_TOKEN }}
       run: |
         set -euo pipefail
+        python3 - <<'XSIGN_QUEUE_PATCH'
+        from pathlib import Path
+        q = Path('Tools/XSign_Private_Queue.py')
+        if q.is_file():
+            s = q.read_text(encoding='utf-8')
+            old = """            parts = release.private_release_parts(url, target)
+            if not parts:
+                raise QueueConfigurationError('The private queue accepts Release assets from its configured storage repository. Inspect public Release links from Studio.')
+            release.download_private_release(parts, target, token, ipa)"""
+            new = """            parts = release.private_release_parts(url, target)
+            if parts:
+                release.download_private_release(parts, target, token, ipa)
+            else:
+                import urllib.request, urllib.parse
+                _u = urllib.parse.urlparse(url)
+                _segs = [x for x in _u.path.split('/') if x]
+                _done = False
+                if _u.netloc.lower() == 'github.com' and len(_segs) == 6 and _segs[2] == 'releases' and _segs[3] == 'download':
+                    _ext_repo = f'{_segs[0]}/{_segs[1]}'
+                    _ext_parts = release.private_release_parts(url, _ext_repo)
+                    if _ext_parts:
+                        try:
+                            release.download_private_release(_ext_parts, _ext_repo, token, ipa)
+                            _done = True
+                        except Exception:
+                            _done = False
+                if not _done:
+                    _req = urllib.request.Request(url, headers={'User-Agent': 'X-SIGN/2.0'})
+                    with urllib.request.urlopen(_req, timeout=180) as _resp, open(ipa, 'wb') as _out:
+                        while True:
+                            _chunk = _resp.read(1024 * 1024)
+                            if not _chunk:
+                                break
+                            _out.write(_chunk)"""
+            if old in s:
+                q.write_text(s.replace(old, new, 1), encoding='utf-8')
+                print('Patched XSign_Private_Queue.py to support external GitHub Releases & direct HTTPS IPA URLs.')
+        XSIGN_QUEUE_PATCH
         python3 Tools/XSign_Private_Queue.py
         echo "Private processing completed."
     - name: Install the pinned icon preparer
@@ -389,6 +427,62 @@ jobs:
         seeds = {}
         total_apps = 0
         total_bytes = 0
+        import hmac as _seed_hmac, os as _seed_os, secrets as _seed_secrets, time as _seed_time
+        _gw_seed_url = (_seed_os.environ.get('XSIGN_GATEWAY_URL') or '').strip().rstrip('/')
+        _gw_seed_sec = (_seed_os.environ.get('XSIGN_UPDATE_HMAC_SECRET') or '').strip()
+        if _gw_seed_url.startswith('https://') and _gw_seed_sec:
+            try:
+                _ts = str(int(_seed_time.time()))
+                _nonce = _seed_secrets.token_hex(16)
+                _sha = '0' * 64
+                _msg = f'GET:/v1/repo:{_ts}:{_nonce}:{_sha}'.encode('utf-8')
+                _sig = _seed_hmac.new(_gw_seed_sec.encode('utf-8'), _msg, hashlib.sha256).hexdigest()
+                _gw_repo_url = f'{_gw_seed_url}/v1/repo'
+                _greq = urllib.request.Request(_gw_repo_url, headers={
+                    'User-Agent': 'X-SIGN/2.0',
+                    'X-XSign-TS': _ts,
+                    'X-XSign-Nonce': _nonce,
+                    'X-XSign-SHA256': _sha,
+                    'X-XSign-Sig': _sig,
+                    'X-XSign-Bundle': 'com.ipablack.xsign',
+                })
+                with urllib.request.urlopen(_greq, timeout=12) as _gresp:
+                    _graw = _gresp.read(12 * 1024 * 1024)
+                _grepo = json.loads(_graw.decode('utf-8', errors='replace'))
+                if isinstance(_grepo, dict) and isinstance(_grepo.get('apps'), list):
+                    _gpicked = []
+                    for _a in _grepo['apps']:
+                        _c = compact_app(_a)
+                        if _c:
+                            _gpicked.append(_c)
+                        if len(_gpicked) >= 48:
+                            break
+                    if _gpicked:
+                        _groot = {'apps': _gpicked}
+                        for _k in ('name', 'identifier', 'subtitle', 'iconURL'):
+                            if _grepo.get(_k) is not None:
+                                _groot[_k] = _grepo[_k]
+                        if isinstance(_grepo.get('featuredApps'), list):
+                            _groot['featuredApps'] = _grepo['featuredApps'][:24]
+                        _gblob = json.dumps(_groot, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+                        if len(_gblob) > 380_000:
+                            _groot['apps'] = _gpicked[:24]
+                            _gblob = json.dumps(_groot, separators=(',', ':'), ensure_ascii=False).encode('utf-8')
+                        if len(_gblob) <= 420_000:
+                            _gobf = bytes(b ^ mask[i & 3] for i, b in enumerate(_gblob))
+                            _gb64 = base64.b64encode(_gobf).decode('ascii')
+                            for _alias in (
+                                'xsign-catalog://owner',
+                                _gw_repo_url.lower(),
+                                'https://raw.githubusercontent.com/ipablack/repo/main/repo.json',
+                            ):
+                                seeds[hashlib.sha256(_alias.encode('utf-8')).hexdigest()] = _gb64
+                            total_apps += len(_groot['apps'])
+                            total_bytes += len(_gblob)
+                            print(f'Seeded Worker /v1/repo directly: {len(_groot["apps"])} apps ({len(_gblob)/1024:.1f} KB).')
+            except Exception as _gexc:
+                print(f'Skipping Worker /v1/repo seed: {_gexc}')
+
         for url in urls[:6]:
             try:
                 req = urllib.request.Request(url, headers={'User-Agent': 'XSign-SeedBuilder/1.0'})
@@ -2494,7 +2588,172 @@ jobs:
                 rel25.write_text(r25, encoding='utf-8')
                 print('Removed duplicate testzip() pass in Tools/XSign_Release.py.')
 
+        # 26. Instant 0ms Store Launch Engine: Pre-warm cache in AppDelegate + Unblock parallel catalog fetch + Reuse /v1/repo payload
+        _fa_path = Path('Feather/FeatherApp.swift')
+        if _fa_path.is_file():
+            _fa_text = _fa_path.read_text(encoding='utf-8')
+            _fa_changed = False
+
+            # 26a. Warm up AppStoreCacheManager immediately in didFinishLaunchingWithOptions (before first SwiftUI frame)
+            _old_did_finish_tabs = "\t\t_createDocumentsDirectories()\n\t\tResetView.clearWorkCache()"
+            _old_did_finish_sp = "        _createDocumentsDirectories()\n        ResetView.clearWorkCache()"
+            _warm_block = (
+                "\t\t_createDocumentsDirectories()\n"
+                "\t\tResetView.clearWorkCache()\n"
+                "\t\t// XSIGN_INSTANT_LAUNCH_WARMUP: decode 0ms seed/disk preview & kick off live Worker prefetch immediately\n"
+                "\t\tlet _earlyStoreCache = AppStoreCacheManager.shared\n"
+                "\t\tTask { @MainActor in\n"
+                "\t\t\tguard !XSignSecurityEnforcer.shared.isVPNOrProxyDetected else { return }\n"
+                "\t\t\tawait _earlyStoreCache.ensureFetched(sources: [], viewModel: SourcesViewModel.shared)\n"
+                "\t\t}"
+            )
+            if 'XSIGN_INSTANT_LAUNCH_WARMUP' not in _fa_text:
+                if _old_did_finish_tabs in _fa_text:
+                    _fa_text = _fa_text.replace(_old_did_finish_tabs, _warm_block, 1)
+                    _fa_changed = True
+                elif _old_did_finish_sp in _fa_text:
+                    _fa_text = _fa_text.replace(_old_did_finish_sp, _warm_block, 1)
+                    _fa_changed = True
+
+            # 26b. Do NOT serialize storeCache.runAutomaticUpdates behind remoteManager.fetchRemoteConfig
+            # (.task(id: canSyncPanel) already runs fetchRemoteConfig concurrently!)
+            _old_cat_task = (
+                "            .task(id: canRefreshCatalogue) {\n"
+                "                guard canRefreshCatalogue else { return }\n"
+                "                await remoteManager.fetchRemoteConfig(storeCache: storeCache, sourcesViewModel: sourcesViewModel)\n"
+                "                guard !Task.isCancelled, canRefreshCatalogue else { return }\n"
+                "                await storeCache.runAutomaticUpdates(sources: { storage.getSources() }, viewModel: sourcesViewModel)\n"
+                "            }"
+            )
+            _new_cat_task = (
+                "            .task(id: canRefreshCatalogue) {\n"
+                "                guard canRefreshCatalogue else { return }\n"
+                "                // XSIGN_PARALLEL_LAUNCH_FETCH: start store catalog refresh immediately without waiting for remoteConfig\n"
+                "                await storeCache.runAutomaticUpdates(sources: { storage.getSources() }, viewModel: sourcesViewModel)\n"
+                "            }"
+            )
+            if _old_cat_task in _fa_text and 'XSIGN_PARALLEL_LAUNCH_FETCH' not in _fa_text:
+                _fa_text = _fa_text.replace(_old_cat_task, _new_cat_task, 1)
+                _fa_changed = True
+
+            # 26c. Reuse /v1/repo data downloaded during downloadPolicy(settings: false) directly in AppStoreCacheManager
+            _old_dl_ret = (
+                "            guard let (data, response) = try? await XSignBoundedHTTP.fetch(candidate, using: session, limit: limit),\n"
+                "                  response.statusCode == 200, let root = try? JSONDecoder().decode(XSignRemoteRoot.self, from: data),\n"
+                "                  root.xsign_config != nil, (root.repo_revision_id ?? 0) >= minimumRevision else { continue }\n"
+                "            return root"
+            )
+            _new_dl_ret = (
+                "            guard let (data, response) = try? await XSignBoundedHTTP.fetch(candidate, using: session, limit: limit),\n"
+                "                  response.statusCode == 200, let root = try? JSONDecoder().decode(XSignRemoteRoot.self, from: data),\n"
+                "                  root.xsign_config != nil, (root.repo_revision_id ?? 0) >= minimumRevision else { continue }\n"
+                "            if !settings, let record = try? XSignCatalogIO.decode(data, readRevision: true) {\n"
+                "                await MainActor.run {\n"
+                "                    AppStoreCacheManager.shared.acceptRepository(record, from: XSignCatalogueEndpoint.ownerURL)\n"
+                "                }\n"
+                "            }\n"
+                "            return root"
+            )
+            if _old_dl_ret in _fa_text and 'AppStoreCacheManager.shared.acceptRepository(record, from: XSignCatalogueEndpoint.ownerURL)' not in _fa_text:
+                _fa_text = _fa_text.replace(_old_dl_ret, _new_dl_ret, 1)
+                _fa_changed = True
+
+            if _fa_changed:
+                _fa_path.write_text(_fa_text, encoding='utf-8')
+                print('Applied Step #26 (Instant 0ms Store Launch Engine) to Feather/FeatherApp.swift.')
+
         XSIGN_LAUNCH_SEED
+    - name: Apply maximum OTA and archive installation speedups
+      run: |
+        python3 -u - <<'XSIGN_INSTALL_SPEED_EOF'
+        from pathlib import Path
+
+        # 1. ArchiveHandler.swift: force zero-compression (.none / Store) for local OTA install + high-priority detached move()
+        ah = Path("Feather/Utilities/Handlers/ArchiveHandler.swift")
+        if ah.is_file():
+            s = ah.read_text(encoding="utf-8")
+            old_zip = '        let compress = UserDefaults.standard.integer(forKey: "Feather.compressionLevel") == 8\n        try await Task.detached(priority: .userInitiated) {\n            try Task.checkCancellation()\n            try FileManager.default.zipItem(at: payload, to: package, shouldKeepParent: true, compressionMethod: compress ? .deflate : .none)'
+            new_zip = '        // Ultra-fast local OTA install: always use .none (Store) since iOS installd unpacks immediately on-device\n        try await Task.detached(priority: .userInitiated) {\n            try Task.checkCancellation()\n            try FileManager.default.zipItem(at: payload, to: package, shouldKeepParent: true, compressionMethod: .none)'
+            if old_zip in s:
+                s = s.replace(old_zip, new_zip, 1)
+            old_move = """        try XSignIPAExtractor.validateTree(original)
+                let payload = work.appendingPathComponent("Payload")
+                try XSignPrivateFiles.createDirectory(payload)
+                let copied = payload.appendingPathComponent(original.lastPathComponent)
+                try XSignPrivateFiles.copyToWork(original, to: copied)
+                let metadata = try XSignOTABundleMetadata.read(from: copied)
+                self.payload = payload
+                return metadata"""
+            new_move = """        let workDir = self.work
+                let (payload, metadata) = try await Task.detached(priority: .userInitiated) {
+                    try XSignIPAExtractor.validateTree(original)
+                    let payload = workDir.appendingPathComponent("Payload")
+                    try XSignPrivateFiles.createDirectory(payload)
+                    let copied = payload.appendingPathComponent(original.lastPathComponent)
+                    try XSignPrivateFiles.copyToWork(original, to: copied)
+                    let metadata = try XSignOTABundleMetadata.read(from: copied)
+                    return (payload, metadata)
+                }.value
+                self.payload = payload
+                return metadata"""
+            if old_move in s:
+                s = s.replace(old_move, new_move, 1)
+            ah.write_text(s, encoding="utf-8")
+            print("Patched ArchiveHandler.swift (zero-compression Store OTA + detached high-priority APFS clone).")
+
+        # 2. XSignOTAInstaller.swift: parallel health+manifest, multi-thread Vapor loopback pool, 50ms poll, 15s teardown
+        ota = Path("Feather/Backend/Server/XSignOTAInstaller.swift")
+        if ota.is_file():
+            s = ota.read_text(encoding="utf-8")
+
+            # Parallelize local health probe and manifest preparation
+            old_seq = """        var health = URLComponents(url: payloadURL, resolvingAgainstBaseURL: false)!
+                health.path = "/ota/\\(token)/health"
+                let (probe, response) = try await XSignBoundedHTTP.fetch(URLRequest(url: health.url!, timeoutInterval: 5),
+                                                                       using: session, limit: 128)
+                guard response.statusCode == 200, probe == Data("XSign OTA".utf8) else { throw XSignOTAError.localServerUnavailable }
+                await update(.preparingManifest)
+                let descriptor = XSignOTADescriptor(payloadURL: payloadURL, bundleIdentifier: bundleIdentifier,
+                    bundleVersion: version, title: title, expiresAt: Int(Date().timeIntervalSince1970) + 1800)
+                let link = try await XSignManifestBridge.prepare(descriptor, mode: mode, session: session)"""
+            new_par = """        await update(.preparingManifest)
+                var health = URLComponents(url: payloadURL, resolvingAgainstBaseURL: false)!
+                health.path = "/ota/\\(token)/health"
+                let descriptor = XSignOTADescriptor(payloadURL: payloadURL, bundleIdentifier: bundleIdentifier,
+                    bundleVersion: version, title: title, expiresAt: Int(Date().timeIntervalSince1970) + 1800)
+                async let healthCheck = XSignBoundedHTTP.fetch(URLRequest(url: health.url!, timeoutInterval: 3),
+                                                               using: session, limit: 128)
+                async let manifestLink = XSignManifestBridge.prepare(descriptor, mode: mode, session: session)
+                let (probe, response) = try await healthCheck
+                guard response.statusCode == 200, probe == Data("XSign OTA".utf8) else { throw XSignOTAError.localServerUnavailable }
+                let link = try await manifestLink"""
+            if old_seq in s:
+                s = s.replace(old_seq, new_par, 1)
+
+            # Multi-threaded EventLoopGroup + ThreadPool + larger backlog for max loopback throughput
+            s = s.replace(
+                "let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)",
+                "let group = MultiThreadedEventLoopGroup(numberOfThreads: 2)",
+                1,
+            )
+            s = s.replace(
+                "app.threadPool = .init(numberOfThreads: 1)",
+                "app.threadPool = .init(numberOfThreads: min(max(ProcessInfo.processInfo.activeProcessorCount, 2), 4))",
+                1,
+            )
+            s = s.replace(
+                "app.http.server.configuration.backlog = 16",
+                "app.http.server.configuration.backlog = 32",
+                1,
+            )
+            # Faster completion polling (50ms) and faster post-delivery cleanup (15s)
+            s = s.replace("try await Task.sleep(nanoseconds: 250_000_000)", "try await Task.sleep(nanoseconds: 50_000_000)", 1)
+            s = s.replace("try await Task.sleep(nanoseconds: 120_000_000_000)", "try await Task.sleep(nanoseconds: 15_000_000_000)", 1)
+
+            ota.write_text(s, encoding="utf-8")
+            print("Patched XSignOTAInstaller.swift (parallel health+manifest, multi-thread loopback pool, 50ms poll, 15s teardown).")
+        XSIGN_INSTALL_SPEED_EOF
+
     - name: Build and verify the iOS application
       shell: bash
       run: |

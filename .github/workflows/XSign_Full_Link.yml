@@ -435,7 +435,9 @@ jobs:
         else:
             print('No live launch seeds fetched; keeping empty fallback.')
         # 3. Stamp build-time anti-tamper hashes (bundleIdentifier & appName) from xsign-build.json
-        build_cfg = Path('xsign-build.json')
+        import os as _os_stamp
+        _rt_cfg = Path(_os_stamp.environ.get('RUNNER_TEMP', '')) / 'xsign-build-settings.json'
+        build_cfg = _rt_cfg if _rt_cfg.is_file() else Path('xsign-build.json')
         if build_cfg.is_file() and target_swift.is_file():
             try:
                 settings = json.loads(build_cfg.read_text(encoding='utf-8')).get('settings', {})
@@ -1808,7 +1810,7 @@ jobs:
                 src_t = src_t.replace(old_comp, new_comp, 1)
 
                 old_tokens = '            "tweak", "dobby", "fishhook", "cydia", "sileo", "zebra", "sideloadly"'
-                new_tokens = '            "tweak", "dobby", "fishhook", "cydia", "sileo", "zebra", "sideloadly",\n            "trustme", "sslpin", "charles", "proxyman", "mitm", "httpcatcher", "thor", "burp", "cr4shed", "choicy"'
+                new_tokens = '            "tweak", "dobby", "fishhook", "cydia", "sileo", "zebra", "sideloadly",\n            "trustme", "sslpin", "charlesproxy", "proxyman", "httpcatcher", "cr4shed", "choicy"'
                 if old_tokens in src_t:
                     src_t = src_t.replace(old_tokens, new_tokens, 1)
 
@@ -1876,7 +1878,7 @@ jobs:
                 '                if lower.hasSuffix(".dylib") && !lower.hasPrefix("libswift") { return true }',
                 '                if lower.hasPrefix("fricon") || lower.hasPrefix("customicon") || lower.hasPrefix("esignicon")',
                 '                    || lower.hasPrefix("alticon") || lower.hasPrefix("newicon")',
-                '                    || (lower.hasSuffix(".png") && (lower.contains("60x60") || lower.contains("76x76") || lower.contains("83.5"))) {',
+                '                    || (lower.hasSuffix(".png") && !lower.hasPrefix("appicon") && !lower.hasPrefix("feather_") && (lower.contains("60x60") || lower.contains("76x76") || lower.contains("83.5"))) {',
                 '                    return true',
                 '                }',
                 '                if lower.hasSuffix(".lproj"), !expectedNameHash.isEmpty {',
@@ -1962,15 +1964,14 @@ jobs:
                 old_name_hash = '    private static let expectedNameHash = "" // __XSIGN_NAME_HASH__'
                 v_hash = ''
                 bld_hash = ''
-                if Path('xsign-build.json').is_file():
+                _rt19 = Path(_os_stamp.environ.get('RUNNER_TEMP', '')) / 'xsign-build-settings.json'
+                _cfg19 = _rt19 if _rt19.is_file() else Path('xsign-build.json')
+                if _cfg19.is_file():
                     try:
-                        st19 = json.loads(Path('xsign-build.json').read_text(encoding='utf-8')).get('settings', {})
-                        sv_str = str(st19.get('shortVersion') or st19.get('version') or '').strip()
-                        bv_str = str(st19.get('buildVersion') or st19.get('build') or '').strip()
+                        st19 = json.loads(_cfg19.read_text(encoding='utf-8')).get('settings', {})
+                        sv_str = str(st19.get('version') or st19.get('shortVersion') or '').strip()
                         if sv_str:
                             v_hash = hashlib.sha256(sv_str.encode('utf-8')).hexdigest()
-                        if bv_str:
-                            bld_hash = hashlib.sha256(bv_str.encode('utf-8')).hexdigest()
                     except Exception:
                         pass
                 # Find the already-stamped expectedNameHash line (may already be stamped in Step 3)
@@ -2022,6 +2023,7 @@ jobs:
                     '            guard let cName = _dyld_get_image_name(i) else { continue }',
                     '            let path = String(cString: cName).lowercased()',
                     '            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !path.contains("/libswift") { return true }',
+                    '            if path.hasPrefix("/system/library/") || path.hasPrefix("/usr/lib/") { continue }',
                 ])
                 assert old_dyld_loop in s19, "dyld loop anchor missing in SourcesView.swift"
                 s19 = s19.replace(old_dyld_loop, new_dyld_loop, 1)

@@ -478,6 +478,7 @@ jobs:
                     'X-XSign-Nonce': _nonce,
                     'X-XSign-SHA256': _sha,
                     'X-XSign-Sig': _sig,
+                    'X-XSign-Sig-V': '2',
                     'X-XSign-Bundle': 'com.ipablack.xsign',
                 })
                 with urllib.request.urlopen(_greq, timeout=12) as _gresp:
@@ -669,8 +670,13 @@ jobs:
             helper_code = '\n'.join(helper_lines)
             if helper_marker in e2 and 'func gatewayRequest(for url: URL)' not in e2:
                 e2 = e2.replace(helper_marker, helper_code + helper_marker, 1)
+                # Upgrade HMAC signing to v2 (covers pathname + query string)
+                old_path_line = '        let path = url.path.isEmpty ? "/" : url.path'
+                new_path_line = '        let basePath = url.path.isEmpty ? "/" : url.path\n        let path = (url.query.map { !$0.isEmpty ? "\\(basePath)?\\($0)" : basePath }) ?? basePath'
+                if old_path_line in e2 and 'let basePath = url.path.isEmpty' not in e2:
+                    e2 = e2.replace(old_path_line, new_path_line, 1)
                 sig_hdr = '        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")'
-                bid_hdr = '        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")\n        request.setValue(Bundle.main.bundleIdentifier ?? "", forHTTPHeaderField: "X-XSign-Bundle")\n        let devSeed = UserDefaults.standard.string(forKey: "xsign.usage.installation_id") ?? ""\n        if !devSeed.isEmpty { request.setValue(devSeed, forHTTPHeaderField: "X-XSign-Dev") }'
+                bid_hdr = '        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")\n        request.setValue("2", forHTTPHeaderField: "X-XSign-Sig-V")\n        request.setValue(Bundle.main.bundleIdentifier ?? "", forHTTPHeaderField: "X-XSign-Bundle")\n        let devSeed = UserDefaults.standard.string(forKey: "xsign.usage.installation_id") ?? ""\n        if !devSeed.isEmpty { request.setValue(devSeed, forHTTPHeaderField: "X-XSign-Dev") }'
                 if sig_hdr in e2 and 'X-XSign-Bundle' not in e2:
                     e2 = e2.replace(sig_hdr, bid_hdr, 1)
                 ep_swift.write_text(e2, encoding='utf-8')
@@ -816,7 +822,7 @@ jobs:
             e_text = e_text.replace('        private let reader: ZsignZipReader', '        private let reader: ZsignZipReader\n        private var buffer = Data(count: 1_048_576)', 1)
             e_text = e_text.replace('            var buffer = Data(count: 262_144)\n', '', 1)
             old_loop_start = '        var done: UInt64 = 0\n        do {\n            for (entry, parts) in items {'
-            new_loop_start = '        var done: UInt64 = 0\n        var createdDirs = Set<String>()\n        do {\n            for (entry, parts) in items {'
+            new_loop_start = '        var done: UInt64 = 0\n        var lastPct = -1\n        var createdDirs = Set<String>()\n        do {\n            for (entry, parts) in items {'
             if old_loop_start in e_text:
                 e_text = e_text.replace(old_loop_start, new_loop_start, 1)
             old_dir_file = '\n'.join([
@@ -1139,7 +1145,6 @@ jobs:
                 tb = tb.replace('import SwiftUI', 'import SwiftUI\nimport UIKit', 1)
             old_tb = '        .onReceive(remote.$config'
             new_tb = '\n'.join([
-                '        .animation(.spring(response: 0.30, dampingFraction: 0.84), value: selectedTab)',
                 '        .onChange(of: selectedTab) { _ in',
                 '            UIImpactFeedbackGenerator(style: .light).impactOccurred()',
                 '        }',
@@ -1269,10 +1274,20 @@ jobs:
             old_fr_start = '            await FRPackageWorkGate.shared.acquire()\n            @Sendable func finish(_ result: Result<String, Error>) async {\n                await FRPackageWorkGate.shared.release()\n                await MainActor.run { completion(result) }\n            }'
             new_fr_start = '\n'.join([
                 '            await FRPackageWorkGate.shared.acquire()',
-                '            let bgTaskID = await MainActor.run { UIApplication.shared.beginBackgroundTask(withName: "XSign.Signing", expirationHandler: nil) }',
+                '            let bgHolder = await MainActor.run { () -> XSignBGTaskHolder in',
+                '                let holder = XSignBGTaskHolder()',
+                '                holder.id = UIApplication.shared.beginBackgroundTask(withName: "XSign.Signing") {',
+                '                    let expired = holder.id',
+                '                    holder.id = .invalid',
+                '                    if expired != .invalid { UIApplication.shared.endBackgroundTask(expired) }',
+                '                }',
+                '                return holder',
+                '            }',
                 '            @Sendable func finish(_ result: Result<String, Error>) async {',
                 '                await MainActor.run {',
-                '                    if bgTaskID != .invalid { UIApplication.shared.endBackgroundTask(bgTaskID) }',
+                '                    let active = bgHolder.id',
+                '                    bgHolder.id = .invalid',
+                '                    if active != .invalid { UIApplication.shared.endBackgroundTask(active) }',
                 '                }',
                 '                await FRPackageWorkGate.shared.release()',
                 '                await MainActor.run { completion(result) }',
@@ -1281,7 +1296,8 @@ jobs:
             if old_fr_start in fr_t and 'XSign.Signing' not in fr_t:
                 if 'import UIKit' not in fr_t:
                     fr_t = fr_t.replace('import UIKit.UIImage', 'import UIKit', 1)
-                fr_swift.write_text(fr_t.replace(old_fr_start, new_fr_start, 1), encoding='utf-8')
+                fr_helper = '\nprivate final class XSignBGTaskHolder: @unchecked Sendable { var id: UIBackgroundTaskIdentifier = .invalid }\n'
+                fr_swift.write_text(fr_t.replace(old_fr_start, new_fr_start, 1) + fr_helper, encoding='utf-8')
                 print('Added UIApplication.beginBackgroundTask continuity to FR.swift signing.')
 
         # 14f. Clean remaining IPA BLACK brand label in SourcesViewModel.swift
@@ -1467,11 +1483,20 @@ jobs:
                     '        }',
                     '    }',
                     '',
+                    '    private static var _profileCache: [String: (mtime: Date, profile: XSignProvisioningProfile)] = [:]',
+                    '    private static func cachedProfile(at url: URL) -> XSignProvisioningProfile? {',
+                    '        let mtime = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast',
+                    '        if let hit = _profileCache[url.path], hit.mtime == mtime { return hit.profile }',
+                    '        guard let parsed = try? XSignProvisioningProfile.read(at: url) else { return nil }',
+                    '        _profileCache[url.path] = (mtime, parsed)',
+                    '        return parsed',
+                    '    }',
+                    '',
                     '    @ViewBuilder',
                     '    private var certificateCompatibilityBanner: some View {',
                     '        if let cert = _selectedCert(),',
                     '           let provisionURL = Storage.shared.getFile(.provision, from: cert),',
-                    '           let profile = try? XSignProvisioningProfile.read(at: provisionURL) {',
+                    '           let profile = Self.cachedProfile(at: provisionURL) {',
                     '            let daysLeft = max(0, Calendar.current.dateComponents([.day], from: Date(), to: profile.expiration).day ?? 0)',
                     '            let updateMismatch = smartUpdateTarget != nil && !profile.isWildcard && smartUpdateTarget?.identifier != profile.bundlePattern',
                     '            HStack(alignment: .top, spacing: 8) {',
@@ -1490,7 +1515,7 @@ jobs:
                     '                    } else {',
                     '                        Text(xsignText("محرك التوافق التلقائي نشط • شهادة محددة (متبقي \\(daysLeft) يوم)"))',
                     '                            .font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)',
-                    '                        Text(xsignText("سيطابق البندل ويزيل الملحقات غير المتوافقة تلقائياً لضمان نجاح التثبيت."))',
+                    '                        Text(xsignText("شهادة ببندل محدد (\\(profile.bundlePattern)). للاحتفاظ ببندل كل تطبيق اختر شهادة عامة (Wildcard)، أو فعّل مطابقة معرف الشهادة."))',
                     '                            .font(.caption2).foregroundStyle(.secondary)',
                     '                    }',
                     '                }',
@@ -1505,6 +1530,284 @@ jobs:
                 sv_t = sv_t + '\n' + smart_ui_ext + '\n'
                 sv_path.write_text(sv_t, encoding='utf-8')
                 print('Upgraded SigningView.swift with Smart Update Preserving Data + Auto-Heal Banner.')
+
+        # 15e2. Red-Team Security + UI/UX + Performance Hardening (Deep Links, RTL, Main-Thread I/O, TamperGuard, Settings)
+        # (a) FeatherApp.swift: Block silent source injection on xsign:///source/ & unify /install/ with Arabic confirmation + tab switch
+        fapp_sec = Path('Feather/FeatherApp.swift')
+        if fapp_sec.is_file():
+            fa_t = fapp_sec.read_text(encoding='utf-8')
+            old_src_dl = '\t\t\tif let fullPath = url.validatedScheme(after: "/source/") {\n\t\t\t\tFR.handleSource(fullPath) { }\n\t\t\t}'
+            new_src_dl = '\n'.join([
+                '            if let fullPath = url.validatedScheme(after: "/source/"),',
+                '               let srcURL = URL(string: fullPath),',
+                '               srcURL.scheme?.lowercased() == "https",',
+                '               let host = srcURL.host, !host.isEmpty',
+                '            {',
+                '                UIAlertController.showAlertWithCancel(',
+                '                    title: xsignText("إضافة سورس خارجي"),',
+                '                    message: xsignText("هل تريد إضافة السورس من \\(host)؟\\nتأكد من أنك تثق بهذا المصدر."),',
+                '                    actions: [',
+                '                        UIAlertAction(title: xsignText("إضافة السورس"), style: .default) { _ in',
+                '                            guard !XSignSecurityEnforcer.shared.isVPNOrProxyDetected else { return }',
+                '                            FR.handleSource(fullPath) { }',
+                '                        }',
+                '                    ]',
+                '                )',
+                '            }',
+            ])
+            if old_src_dl in fa_t:
+                fa_t = fa_t.replace(old_src_dl, new_src_dl, 1)
+                print('Hardened FeatherApp.swift: added Arabic confirmation & HTTPS guard for xsign:///source/.')
+            old_inst_dl = '\n'.join([
+                '\t\t\tif',
+                '\t\t\t\tlet fullPath = url.validatedScheme(after: "/install/"),',
+                '\t\t\t\tlet downloadURL = URL(string: fullPath)',
+                '\t\t\t{',
+                '\t\t\t\tUIAlertController.showAlertWithCancel(',
+                '\t\t\t\t\ttitle: .localized("Install"),',
+                '\t\t\t\t\tmessage: .localized("Do you want to download and install this file?"),',
+                '\t\t\t\t\tactions: [',
+                '\t\t\t\t\t\tUIAlertAction(title: .localized("Install"), style: .default) { _ in',
+                '\t\t\t\t\t\t\tguard !XSignSecurityEnforcer.shared.isVPNOrProxyDetected else { return }',
+                '\t\t\t\t\t\t\t_ = DownloadManager.shared.startDownload(from: downloadURL)',
+                '\t\t\t\t\t\t}',
+                '\t\t\t\t\t]',
+                '\t\t\t\t)',
+                '\t\t\t}',
+            ])
+            new_inst_dl = '\n'.join([
+                '            if let fullPath = url.validatedScheme(after: "/install/"),',
+                '               let downloadURL = URL(string: fullPath),',
+                '               downloadURL.scheme?.lowercased() == "https",',
+                '               let host = downloadURL.host, !host.isEmpty',
+                '            {',
+                '                let fileTitle = downloadURL.lastPathComponent.isEmpty ? host : downloadURL.lastPathComponent',
+                '                UIAlertController.showAlertWithCancel(',
+                '                    title: xsignText("تثبيت مباشر عبر رابط XSign"),',
+                '                    message: xsignText("هل تريد تنزيل وتثبيت \\(fileTitle) من \\(host)؟"),',
+                '                    actions: [',
+                '                        UIAlertAction(title: xsignText("تنزيل وتثبيت"), style: .default) { _ in',
+                '                            guard !XSignSecurityEnforcer.shared.isVPNOrProxyDetected else { return }',
+                '                            _ = DownloadManager.shared.startDownload(from: downloadURL)',
+                '                            if TabEnum.visibleTabs(for: remoteManager.config?.dashboard).contains(.library) {',
+                '                                selectedTab = .library',
+                '                            }',
+                '                        }',
+                '                    ]',
+                '                )',
+                '            }',
+            ])
+            if old_inst_dl in fa_t:
+                fa_t = fa_t.replace(old_inst_dl, new_inst_dl, 1)
+                print('Hardened FeatherApp.swift: unified /install/ with HTTPS guard, host display, Arabic UX & library tab switch.')
+            fapp_sec.write_text(fa_t, encoding='utf-8')
+
+        # (b) LibraryView.swift: Fix hardcoded chevron.left -> chevron.forward for proper RTL/LTR mirroring
+        lv_rtl = Path('Feather/Views/Library/LibraryView.swift')
+        if lv_rtl.is_file():
+            lv_t2 = lv_rtl.read_text(encoding='utf-8')
+            if 'Image(systemName: "chevron.left")' in lv_t2:
+                lv_t2 = lv_t2.replace('Image(systemName: "chevron.left")', 'Image(systemName: "chevron.forward")')
+                lv_rtl.write_text(lv_t2, encoding='utf-8')
+                print('Fixed LibraryView.swift: replaced hardcoded chevron.left with auto-mirroring chevron.forward.')
+
+        # (c) SettingsView.swift: Remove force-unwrapped hardcoded notice URL
+        set_sec = Path('Feather/Views/Settings/SettingsView.swift')
+        if set_sec.is_file():
+            st_t = set_sec.read_text(encoding='utf-8')
+            old_notice_url = '    private let endpointURL = URL(string: "https://xsign-unified-gateway.313ipablack.workers.dev/notice/latest")!'
+            new_notice_url = '    private var endpointURL: URL? { URL(string: "https://xsign-unified-gateway.313ipablack.workers.dev/notice/latest") }'
+            if old_notice_url in st_t:
+                st_t = st_t.replace(old_notice_url, new_notice_url, 1)
+                st_t = st_t.replace('var req = URLRequest(url: endpointURL,', 'guard let epURL = endpointURL else { return }\n        var req = URLRequest(url: epURL,', 1)
+                st_t = st_t.replace('URLRequest(url: endpointURL)', 'URLRequest(url: epURL)', 1)
+                set_sec.write_text(st_t, encoding='utf-8')
+                print('Hardened SettingsView.swift: removed force-unwrap on notice endpointURL.')
+
+        # (d) SourcesView.swift: Remove duplicate dyld check in XSignTamperGuard & cache provision profile in triggerInstantZSign
+        sv_sec = Path('Feather/Views/Sources/SourcesView.swift')
+        if sv_sec.is_file():
+            src_t = sv_sec.read_text(encoding='utf-8')
+            dup_dyld = '            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !path.contains("/libswift") { return true }\n            if path.hasPrefix("/system/library/") || path.hasPrefix("/usr/lib/") { continue }\n            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !path.contains("/libswift") {\n                return true\n            }'
+            clean_dyld = '            if path.hasPrefix("/system/library/") || path.hasPrefix("/usr/lib/") { continue }\n            if path.hasPrefix(bundlePrefix) && path.hasSuffix(".dylib") && !path.contains("/libswift") {\n                return true\n            }'
+            if dup_dyld in src_t:
+                src_t = src_t.replace(dup_dyld, clean_dyld, 1)
+                print('Cleaned SourcesView.swift: removed duplicate dyld check in XSignTamperGuard.')
+            old_inst_prov = '\n'.join([
+                '        if let provisionURL = Storage.shared.getFile(.provision, from: cert),',
+                '           let rawData = try? Data(contentsOf: provisionURL),',
+                '           let start = rawData.range(of: Data("<?xml".utf8)),',
+                '           let end = rawData.range(of: Data("</plist>".utf8), in: start.lowerBound..<rawData.endIndex),',
+                '           let plist = try? PropertyListSerialization.propertyList(',
+                '               from: rawData.subdata(in: start.lowerBound..<end.upperBound), format: nil',
+                '           ) as? [String: Any],',
+                '           let entitlements = plist["Entitlements"] as? [String: Any],',
+                '           let appID = entitlements["application-identifier"] as? String,',
+                '           let dotIndex = appID.firstIndex(of: ".") {',
+                '            let pattern = String(appID[appID.index(after: dotIndex)...])',
+            ])
+            new_inst_prov = '\n'.join([
+                '        if let provisionURL = Storage.shared.getFile(.provision, from: cert),',
+                '           let profile = try? XSignProvisioningProfile.read(at: provisionURL) {',
+                '            let pattern = profile.bundlePattern',
+            ])
+            if old_inst_prov in src_t:
+                src_t = src_t.replace(old_inst_prov, new_inst_prov, 1)
+                print('Optimized SourcesView.swift: unified triggerInstantZSign provisioning profile reader.')
+            sv_sec.write_text(src_t, encoding='utf-8')
+
+        # (e) SigningView.swift: Replace raw Data(contentsOf: provisionURL) on tap with cachedProfile(at:)
+        sg_sec = Path('Feather/Views/Signing/SigningView.swift')
+        if sg_sec.is_file():
+            sg_t = sg_sec.read_text(encoding='utf-8')
+            old_sg_prov = '\n'.join([
+                '        if requestedOptions.signingOption == .default,',
+                '           let cert = _selectedCert(),',
+                '           let provisionURL = Storage.shared.getFile(.provision, from: cert),',
+                '           let rawData = try? Data(contentsOf: provisionURL),',
+                '           let start = rawData.range(of: Data("<?xml".utf8)),',
+                '           let end = rawData.range(of: Data("</plist>".utf8), in: start.lowerBound..<rawData.endIndex),',
+                '           let plist = try? PropertyListSerialization.propertyList(',
+                '               from: rawData.subdata(in: start.lowerBound..<end.upperBound), format: nil',
+                '           ) as? [String: Any],',
+                '           let entitlements = plist["Entitlements"] as? [String: Any],',
+                '           let appID = entitlements["application-identifier"] as? String,',
+                '           let dotIndex = appID.firstIndex(of: ".") {',
+                '            let pattern = String(appID[appID.index(after: dotIndex)...])',
+            ])
+            new_sg_prov = '\n'.join([
+                '        if requestedOptions.signingOption == .default,',
+                '           let cert = _selectedCert(),',
+                '           let provisionURL = Storage.shared.getFile(.provision, from: cert),',
+                '           let profile = Self.cachedProfile(at: provisionURL) {',
+                '            let pattern = profile.bundlePattern',
+            ])
+            if old_sg_prov in sg_t:
+                sg_t = sg_t.replace(old_sg_prov, new_sg_prov, 1)
+                sg_sec.write_text(sg_t, encoding='utf-8')
+                print('Optimized SigningView.swift: replaced raw main-thread provision read with cachedProfile(at:).')
+
+        # 15e3. Feather v2.10.1 + Deep Signing Engine Hardening (Revocation Crash, DER Entitlements, Temp Leak, AnyCodable, Smart Retry)
+        # (a) Storage+Certificate.swift (Feather v2.10.1): Fix CoreData & empty-path crash in revokagedCertificate
+        sc_path = Path('Feather/Backend/Storage/Storage+Certificate.swift')
+        if sc_path.is_file():
+            sc_t = sc_path.read_text(encoding='utf-8')
+            old_rev = '\n'.join([
+                '\tfunc revokagedCertificate(for cert: CertificatePair) {',
+                '\t\tguard !cert.revoked else { return }',
+                '\t\t',
+                '        guard let password = try? signingPassword(for: cert) else { return }',
+                '\t\tZsign.checkRevokage(',
+                '\t\t\tprovisionPath: Storage.shared.getFile(.provision, from: cert)?.path ?? "",',
+                '\t\t\tp12Path: Storage.shared.getFile(.certificate, from: cert)?.path ?? "",',
+                '\t\t\tp12Password: password',
+                '\t\t) { (status, _, _) in',
+                '\t\t\tif status == 1 {',
+                '\t\t\t\tDispatchQueue.main.async {',
+                '\t\t\t\t\tcert.revoked = true',
+                '\t\t\t\t\tself.saveContext()',
+                '\t\t\t\t}',
+                '\t\t\t}',
+                '\t\t}',
+                '\t}',
+            ])
+            new_rev = '\n'.join([
+                '    func revokagedCertificate(for cert: CertificatePair) {',
+                '        guard !cert.isDeleted, !cert.revoked else { return }',
+                '        guard let password = try? signingPassword(for: cert),',
+                '              let provPath = Storage.shared.getFile(.provision, from: cert)?.path,',
+                '              let p12Path = Storage.shared.getFile(.certificate, from: cert)?.path,',
+                '              FileManager.default.isReadableFile(atPath: provPath),',
+                '              FileManager.default.isReadableFile(atPath: p12Path) else { return }',
+                '        let objectID = cert.objectID',
+                '        Zsign.checkRevokage(',
+                '            provisionPath: provPath,',
+                '            p12Path: p12Path,',
+                '            p12Password: password',
+                '        ) { (status, _, _) in',
+                '            if status == 1 {',
+                '                DispatchQueue.main.async {',
+                '                    guard let liveCert = try? self.context.existingObject(with: objectID) as? CertificatePair,',
+                '                          !liveCert.isDeleted, !liveCert.revoked else { return }',
+                '                    liveCert.revoked = true',
+                '                    self.saveContext()',
+                '                }',
+                '            }',
+                '        }',
+                '    }',
+            ])
+            if old_rev in sc_t:
+                sc_path.write_text(sc_t.replace(old_rev, new_rev, 1), encoding='utf-8')
+                print('Fixed Storage+Certificate.swift: prevented CoreData & empty-path crash during revocation check (Feather v2.10.1).')
+
+        # (b) Zsign/src/signing.cpp: Safe DER Entitlements encoding (no assert/abort or corrupt TLV on data/double/date)
+        zs_sign = Path('Zsign/src/signing.cpp')
+        if zs_sign.is_file():
+            zs_t = zs_sign.read_text(encoding='utf-8')
+            old_der_loop = '\t\t\tstring& strKey = arrKeys[i];\n\t\t\tstring strVal = _DER(data[strKey]);\n\n\t\t\tstrDict.append(1, 0x30);'
+            new_der_loop = '\t\t\tstring& strKey = arrKeys[i];\n\t\t\tstring strVal = _DER(data[strKey]);\n\t\t\tif (strVal.empty()) { continue; }\n\n\t\t\tstrDict.append(1, 0x30);'
+            if old_der_loop in zs_t:
+                zs_t = zs_t.replace(old_der_loop, new_der_loop, 1)
+            old_der_tail = '\n'.join([
+                '\t} else if (data.is_double()) {',
+                '\t\tassert(false);',
+                '\t} else if (data.is_date()) {',
+                '\t\tassert(false);',
+                '\t} else if (data.is_data()) {',
+                '\t\tassert(false);',
+                '\t} else {',
+                '\t\tassert(false && "Unsupported Entitlements DER Type");',
+                '\t}',
+            ])
+            new_der_tail = '\n'.join([
+                '\t} else if (data.is_data()) {',
+                '\t\tstring strVal = data.as_string();',
+                '\t\tstrOutput.append(1, 0x04);',
+                '\t\t_DERLength(strOutput, strVal.size());',
+                '\t\tstrOutput += strVal;',
+                '\t} else if (data.is_double() || data.is_date()) {',
+                '\t\treturn string();',
+                '\t} else {',
+                '\t\treturn string();',
+                '\t}',
+            ])
+            if old_der_tail in zs_t:
+                zs_t = zs_t.replace(old_der_tail, new_der_tail, 1)
+                zs_sign.write_text(zs_t, encoding='utf-8')
+                print('Hardened Zsign/src/signing.cpp: safe ASN.1 DER encoding for data entitlements & graceful skip of unsupported types.')
+
+        # (c) SigningHandler.swift: Prevent temp disk leak on failed signing + fix AnyCodable crash & empty keychain-access-groups
+        sh_deep = Path('Feather/Utilities/Handlers/SigningHandler.swift')
+        if sh_deep.is_file():
+            shd = sh_deep.read_text(encoding='utf-8')
+            old_mod_start = '\tfunc modify() async throws {\n\t\tguard let movedAppPath = _movedAppPath else {'
+            new_mod_start = '\tfunc modify() async throws {\n\t\tvar _xsignDidMove = false\n\t\tdefer {\n\t\t\tif !_xsignDidMove {\n\t\t\t\tlet _leakedDir = _uniqueWorkDir\n\t\t\t\tTask.detached(priority: .utility) { try? FileManager.default.removeItem(at: _leakedDir) }\n\t\t\t}\n\t\t}\n\t\tguard let movedAppPath = _movedAppPath else {'
+            if old_mod_start in shd and '_xsignDidMove' not in shd:
+                shd = shd.replace(old_mod_start, new_mod_start, 1)
+                shd = shd.replace('try await self.move()\n', 'try await self.move()\n        _xsignDidMove = true\n', 1)
+                print('Fixed SigningHandler.swift: added defer cleanup of _uniqueWorkDir to eliminate disk-space leaks on failed signings.')
+            old_anyc = 'return AnyCodable(substituted)'
+            if old_anyc in shd:
+                shd = shd.replace(old_anyc, 'return substituted', 1)
+                print('Fixed SigningHandler.swift: unwrapped AnyCodable in _mergeEntitlements to prevent PropertyListSerialization crash.')
+            old_kcg = '\t\t\tbaseDictionary["keychain-access-groups"] = updatedGroups'
+            new_kcg = '\t\t\tif updatedGroups.isEmpty {\n\t\t\t\tbaseDictionary.removeValue(forKey: "keychain-access-groups")\n\t\t\t} else {\n\t\t\t\tbaseDictionary["keychain-access-groups"] = updatedGroups\n\t\t\t}'
+            if old_kcg in shd:
+                shd = shd.replace(old_kcg, new_kcg, 1)
+                print('Fixed SigningHandler.swift: omitted empty keychain-access-groups array in _mergeEntitlements.')
+            sh_deep.write_text(shd, encoding='utf-8')
+
+        # (d) ZsignHandler.swift: Smart retry guard (avoid redundant retry when no PlugIns/entitlements exist)
+        zh_deep = Path('Feather/Utilities/Handlers/ZsignHandler.swift')
+        if zh_deep.is_file():
+            zhd = zh_deep.read_text(encoding='utf-8')
+            old_zh_retry = '\t\tif !success {\n\t\t\tlet fm = FileManager.default\n\t\t\tfor sub in ["PlugIns", "Watch", "Extensions", "_CodeSignature"] {\n\t\t\t\tlet subURL = _appUrl.appendingPathComponent(sub)\n\t\t\t\tif fm.fileExists(atPath: subURL.path) { try? fm.removeItem(at: subURL) }\n\t\t\t}'
+            new_zh_retry = '\t\tif !success {\n\t\t\tlet fm = FileManager.default\n\t\t\tvar _hadRetryTarget = !entitlementsPath.isEmpty\n\t\t\tfor sub in ["PlugIns", "Watch", "Extensions", "_CodeSignature"] {\n\t\t\t\tlet subURL = _appUrl.appendingPathComponent(sub)\n\t\t\t\tif fm.fileExists(atPath: subURL.path) {\n\t\t\t\t\tif sub != "_CodeSignature" { _hadRetryTarget = true }\n\t\t\t\t\ttry? fm.removeItem(at: subURL)\n\t\t\t\t}\n\t\t\t}\n\t\t\tif _hadRetryTarget {'
+            if old_zh_retry in zhd and '_hadRetryTarget' not in zhd:
+                zhd = zhd.replace(old_zh_retry, new_zh_retry, 1)
+                zhd = zhd.replace('\t\t\t}.value\n\t\t}\n\t\tguard success else {', '\t\t\t}.value\n\t\t\t}\n\t\t}\n\t\tguard success else {', 1)
+                zh_deep.write_text(zhd, encoding='utf-8')
+                print('Optimized ZsignHandler.swift: gated PlugIns retry to skip redundant re-runs on password/cert failures.')
 
         # 15f. Smart Certificate Compatibility Auto-Heal Engine in SigningHandler.swift
         sh_heal_path = Path('Feather/Utilities/Handlers/SigningHandler.swift')
@@ -1785,20 +2088,29 @@ jobs:
                     '    }',
                     '',
                     '    private var xsignAvailableUpdates: [XSignPendingUpdate] {',
-                    '        let catalogApps = xsignSourcesVM.sources.values.flatMap(\\.apps)',
-                    '        guard !catalogApps.isEmpty, !_signedApps.isEmpty else { return [] }',
+                    '        guard !_signedApps.isEmpty, !xsignSourcesVM.sources.isEmpty else { return [] }',
+                    '        var byBundleID: [String: (name: String, ver: String, url: URL)] = [:]',
+                    '        for source in xsignSourcesVM.sources.values {',
+                    '            for app in source.apps {',
+                    '                guard let bid = app.id, !bid.isEmpty,',
+                    '                      let ver = app.currentVersion, !ver.isEmpty,',
+                    '                      let url = app.currentDownloadUrl else { continue }',
+                    '                if let existing = byBundleID[bid],',
+                    '                   ver.compare(existing.ver, options: .numeric) != .orderedDescending { continue }',
+                    '                byBundleID[bid] = (app.currentName, ver, url)',
+                    '            }',
+                    '        }',
+                    '        guard !byBundleID.isEmpty else { return [] }',
                     '        var found: [XSignPendingUpdate] = []',
                     '        var seen = Set<String>()',
                     '        for signed in _signedApps {',
-                    '            guard let sID = signed.identifier, !sID.isEmpty, let sVer = signed.version, !sVer.isEmpty else { continue }',
-                    '            if let match = catalogApps.first(where: { app in',
-                    '                guard let bid = app.id, !bid.isEmpty else { return false }',
-                    '                return sID == bid || sID.hasPrefix(bid + ".")',
-                    '            }), let newVer = match.currentVersion, !newVer.isEmpty,',
-                    '               newVer.compare(sVer, options: .numeric) == .orderedDescending,',
-                    '               let dlURL = match.currentDownloadUrl,',
+                    '            guard let sID = signed.identifier, !sID.isEmpty,',
+                    '                  let sVer = signed.version, !sVer.isEmpty else { continue }',
+                    '            let match = byBundleID[sID] ?? byBundleID.first(where: { sID.hasPrefix($0.key + ".") })?.value',
+                    '            if let match,',
+                    '               match.ver.compare(sVer, options: .numeric) == .orderedDescending,',
                     '               seen.insert(sID).inserted {',
-                    '                found.append(XSignPendingUpdate(id: sID, signedName: signed.name ?? match.currentName, oldVersion: sVer, newVersion: newVer, downloadURL: dlURL))',
+                    '                found.append(XSignPendingUpdate(id: sID, signedName: signed.name ?? match.name, oldVersion: sVer, newVersion: match.ver, downloadURL: match.url))',
                     '            }',
                     '        }',
                     '        return found',
@@ -1823,10 +2135,10 @@ jobs:
                     '                    }',
                     '                    .padding(.vertical, 4)',
                     '                }',
-                    '                .onAppear { XSignCertHealthMonitor.scheduleExpiryReminders(for: cert) }',
+                    '                .onAppear { XSignCertExpiryScheduler.shared.rescheduleAll() }',
                     '            } else {',
                     '                Color.clear.frame(height: 0).listRowInsets(EdgeInsets()).listRowBackground(Color.clear)',
-                    '                    .onAppear { XSignCertHealthMonitor.scheduleExpiryReminders(for: cert) }',
+                    '                    .onAppear { XSignCertExpiryScheduler.shared.rescheduleAll() }',
                     '            }',
                     '        }',
                     '    }',
@@ -1887,7 +2199,7 @@ jobs:
                     '                                .font(.caption).foregroundStyle(.secondary)',
                     '                        }',
                     '                        Spacer()',
-                    '                        Image(systemName: "chevron.left").font(.caption).foregroundStyle(.secondary)',
+                    '                        Image(systemName: "chevron.forward").font(.caption).foregroundStyle(.secondary)',
                     '                    }',
                     '                }',
                     '            }',
@@ -2213,59 +2525,24 @@ jobs:
                 mk_t = mk_t.replace(old_xb, new_xb, 1)
                 mk_path.write_text(mk_t, encoding='utf-8')
                 print('Upgraded Makefile with multi-threaded parallel xcodebuild pipeline.')
-        # 22. Feather-Parity Zero-Failure Signing Engine (matches claration/feather Zsign-Package behavior on Explicit App IDs & nested bundles)
-        # 22a. Zsign/src/openssl.cpp: Never abort EntitlementsForBundle on Explicit App ID / nested executable mismatch; fall back to profile entitlements like claration/feather
-        ossl_cpp = Path('Zsign/src/openssl.cpp')
-        if ossl_cpp.exists():
-            oc = ossl_cpp.read_text(encoding='utf-8')
-            old_ent_guard = '\n'.join([
-                '\tif (!ApplicationIdentifierForBundle(bundleId, identifier) ||',
-                '\t\t!requested.read_plist(m_strEntitleData) || !requested.is_object()) return false;',
-            ])
-            new_ent_guard = '\n'.join([
-                '\tif (!ApplicationIdentifierForBundle(bundleId, identifier) ||',
-                '\t\t!requested.read_plist(m_strEntitleData) || !requested.is_object()) {',
-                '\t\tif (!m_strEntitleData.empty()) {',
-                '\t\t\tentitlements = m_strEntitleData;',
-                '\t\t} else {',
-                '\t\t\tm_provisionEntitlements.style_write_plist(entitlements);',
-                '\t\t}',
-                '\t\treturn true;',
-                '\t}',
-            ])
-            if old_ent_guard in oc:
-                oc = oc.replace(old_ent_guard, new_ent_guard, 1)
-                ossl_cpp.write_text(oc, encoding='utf-8')
-                print('Patched Zsign/src/openssl.cpp with Feather-parity EntitlementsForBundle fallback.')
+        # 22. Zero-Crash Signing Engine & Per-App Bundle ID Preservation
+        # 22a. Zsign/src/archo.h & archo.cpp: Convert static global s_uExecSegLimit to per-instance m_uExecSegLimit (prevents execSegLimit corruption & AMFI SIGKILL crash)
+        archo_h = Path('Zsign/src/archo.h')
+        archo_cpp = Path('Zsign/src/archo.cpp')
+        if archo_h.exists() and archo_cpp.exists():
+            ah_t = archo_h.read_text(encoding='utf-8')
+            ac_t = archo_cpp.read_text(encoding='utf-8')
+            if 'static uint64_t s_uExecSegLimit;' in ah_t:
+                ah_t = ah_t.replace('static uint64_t s_uExecSegLimit;', 'uint64_t m_uExecSegLimit;', 1)
+                archo_h.write_text(ah_t, encoding='utf-8')
+            if 'uint64_t ZArchO::s_uExecSegLimit = 0;' in ac_t:
+                ac_t = ac_t.replace('uint64_t ZArchO::s_uExecSegLimit = 0;\n', '', 1)
+                ac_t = ac_t.replace('m_uLoadCommandsFreeSpace = 0;', 'm_uLoadCommandsFreeSpace = 0;\n\tm_uExecSegLimit = 0;', 1)
+                ac_t = ac_t.replace('s_uExecSegLimit', 'm_uExecSegLimit')
+                archo_cpp.write_text(ac_t, encoding='utf-8')
+                print('Converted ZArchO::s_uExecSegLimit to per-instance m_uExecSegLimit in archo.h/archo.cpp.')
 
-        # 22b. Zsign/src/bundle.cpp: Never abort SignNode on nested bundle ID mismatch (matches claration/feather) + update Prepare_Zsign.py SHA-256
-        bundle_cpp22 = Path('Zsign/src/bundle.cpp')
-        if bundle_cpp22.exists():
-            bc22 = bundle_cpp22.read_text(encoding='utf-8')
-            old_nested_reject = '\n'.join([
-                '\t\tif (!signAsset->ApplicationIdentifierForBundle(strBundleId, identity)) {',
-                '\t\t\tZLog::ErrorV(">>> Provisioning profile does not cover nested bundle ID: %s\\n", strBundleId.c_str());',
-                '\t\t\treturn false;',
-                '\t\t}',
-            ])
-            new_nested_warn = '\n'.join([
-                '\t\tif (!signAsset->ApplicationIdentifierForBundle(strBundleId, identity)) {',
-                '\t\t\tZLog::WarnV(">>> Provisioning profile does not cover nested bundle ID (continuing like Feather): %s\\n", strBundleId.c_str());',
-                '\t\t}',
-            ])
-            if old_nested_reject in bc22:
-                bc22 = bc22.replace(old_nested_reject, new_nested_warn, 1)
-                bundle_cpp22.write_text(bc22, encoding='utf-8')
-                prep_z22 = Path('Tools/Prepare_Zsign.py')
-                if prep_z22.exists():
-                    new_sha22 = hashlib.sha256(bundle_cpp22.read_bytes()).hexdigest()
-                    pz22 = prep_z22.read_text(encoding='utf-8')
-                    if new_sha22 not in pz22:
-                        pz22 = pz22.replace('if current in (AFTER, IDENTITY_FIXED', f"if current in (AFTER, IDENTITY_FIXED, '{new_sha22}'", 1)
-                        prep_z22.write_text(pz22, encoding='utf-8')
-                print('Patched Zsign/src/bundle.cpp with Feather-parity nested bundle tolerance + synced Prepare_Zsign.py.')
-
-        # 22c. Zsign/swift/zsign.mm: Disable relative ./.zsign_cache on iOS sandbox (read-only CWD)
+        # 22b. Zsign/swift/zsign.mm: Disable relative ./.zsign_cache on iOS sandbox (read-only CWD)
         zsign_mm = Path('Zsign/swift/zsign.mm')
         if zsign_mm.exists():
             mm_t = zsign_mm.read_text(encoding='utf-8')
@@ -2273,20 +2550,29 @@ jobs:
                 zsign_mm.write_text(mm_t.replace('bool bEnableCache = true;', 'bool bEnableCache = false;', 1), encoding='utf-8')
                 print('Disabled relative .zsign_cache in Zsign/swift/zsign.mm.')
 
-        # 22d. Feather/Utilities/FR.swift: Always allow Explicit App ID matching even if metadata lock is active (for 1-tap Store installs)
-        fr_swift = Path('Feather/Utilities/FR.swift')
-        if fr_swift.exists():
-            fr_t = fr_swift.read_text(encoding='utf-8')
-            old_fr_match = '                    if permittedOptions.matchCertificateAppID == true, locks.allowsAppMetadataEditing, selfUpdatePermit == nil,'
-            new_fr_match = '                    if selfUpdatePermit == nil,'
-            if old_fr_match in fr_t:
-                fr_t = fr_t.replace(old_fr_match, new_fr_match, 1)
-                old_fr_res = '                       let resolved = try? profile.signingIdentifier(for: current, allowRemap: true,\n                           metadataEditingAllowed: true, preserveBatchIdentity: preserveBundleForBatch, protectedIdentifier: protectedID) {'
-                new_fr_res = '                       (permittedOptions.matchCertificateAppID == true || !profile.isWildcard),\n                       let resolved = try? profile.signingIdentifier(for: current, allowRemap: true,\n                           metadataEditingAllowed: locks.allowsAppMetadataEditing || !profile.isWildcard, preserveBatchIdentity: preserveBundleForBatch, protectedIdentifier: protectedID) {'
-                if old_fr_res in fr_t:
-                    fr_t = fr_t.replace(old_fr_res, new_fr_res, 1)
-                    fr_swift.write_text(fr_t, encoding='utf-8')
-                    print('Patched FR.swift for automatic Explicit App ID compatibility matching.')
+        # 22c. SigningHandler.swift: Fix _mergeEntitlements typo ("application.identifier" -> "application-identifier") so scoped wildcards are never corrupted
+        sh_ent = Path('Feather/Utilities/Handlers/SigningHandler.swift')
+        if sh_ent.exists():
+            she_t = sh_ent.read_text(encoding='utf-8')
+            old_ent_skip = 'key == "application.identifier"'
+            new_ent_skip = 'key == "application-identifier" || key == "com.apple.application-identifier"'
+            if old_ent_skip in she_t:
+                sh_ent.write_text(she_t.replace(old_ent_skip, new_ent_skip, 1), encoding='utf-8')
+                print('Fixed application-identifier key typo in SigningHandler.swift _mergeEntitlements.')
+
+        # 22d. SigningView.swift & SourcesView.swift: Stop forcing every app to the same Explicit App ID; preserve each app own CFBundleIdentifier
+        for sv_rel, var_name in [
+            ('Feather/Views/Signing/SigningView.swift', 'requestedOptions'),
+            ('Feather/Views/Sources/SourcesView.swift', 'options'),
+        ]:
+            sv_p = Path(sv_rel)
+            if sv_p.exists():
+                sv_txt = sv_p.read_text(encoding='utf-8')
+                old_force_id = f'}} else if !pattern.isEmpty, current != pattern {{\n                {var_name}.appIdentifier = pattern\n            }}'
+                new_respect_id = f'}} else if !pattern.isEmpty, current != pattern, {var_name}.matchCertificateAppID == true {{\n                {var_name}.appIdentifier = pattern\n            }}'
+                if old_force_id in sv_txt:
+                    sv_p.write_text(sv_txt.replace(old_force_id, new_respect_id, 1), encoding='utf-8')
+                    print(f'Preserved per-app CFBundleIdentifier in {sv_rel} (no silent Explicit App ID overwrite).')
 
         # 23. Server-Grade Ultra-Fast IPA Import & Multi-Core Hardware CodeSlot Signing
         # 23a. Zsign/src/signing.cpp: Multi-core CommonCrypto HW SHA1/SHA256 for 4KB CodeSlots + single pre-allocated buffer (5x-8x faster binary signing)
@@ -2379,6 +2665,11 @@ jobs:
                 ex = ex.replace('import Foundation\n', 'import Foundation\n#if canImport(Darwin)\nimport Darwin\n#endif\n', 1)
                 ex = ex.replace('Data(count: 1_048_576)', 'Data(count: 2_097_152)', 1)
                 old_extract_file = '\n'.join([
+                    '                #if os(iOS) || targetEnvironment(macCatalyst)',
+                    '                let fileAttrs: [FileAttributeKey: Any] = [.posixPermissions: finalMode, .protectionKey: FileProtectionType.complete]',
+                    '                #else',
+                    '                let fileAttrs: [FileAttributeKey: Any] = [.posixPermissions: finalMode]',
+                    '                #endif',
                     '                guard !fm.fileExists(atPath: target.path), fm.createFile(atPath: target.path, contents: nil, attributes: fileAttrs) else {',
                     '                    throw InvalidArchive.unsafePath',
                     '                }',
@@ -2408,7 +2699,6 @@ jobs:
                     '                } catch { try? output.close(); throw error }',
                 ])
                 new_extract_file = '\n'.join([
-                    '                var lastPct = -1',
                     '                var written: UInt64 = 0',
                     '                let fd: Int32 = target.withUnsafeFileSystemRepresentation { cPath in',
                     '                    guard let cPath else { return -1 }',
@@ -2506,80 +2796,7 @@ jobs:
                     sig24.write_text(s24, encoding='utf-8')
                     print('Added thread-safe CMS mutex in Zsign/src/signing.cpp.')
 
-        # 24b. Zsign/src/bundle.cpp: Parallel multi-core signing of all standalone Mach-O dylibs in SignNode
-        bnd24 = Path('Zsign/src/bundle.cpp')
-        if bnd24.exists():
-            b24 = bnd24.read_text(encoding='utf-8')
-            old_sign_files = '\n'.join([
-                '\tif (jvNode.has("files")) {',
-                '\t\tfor (size_t i = 0; i < jvNode["files"].size(); i++) {',
-                '\t\t\tstring strFile = jvNode["files"][i];',
-                '\t\t\tZLog::PrintV(">>> SignFile: \\t%s\\n", strFile.c_str());',
-                '\t\t\tZMachO macho;',
-                '\t\t\tif (macho.InitV("%s/%s", m_strAppFolder.c_str(), strFile.c_str())) {',
-                '\t\t\t\tif (!macho.Sign(m_pSignAsset, m_bForceSign, "", "", "", "")) return false;',
-                '\t\t\t} else {',
-                '\t\t\t\tZLog::WarnV(">>> Warning: Skipping non-Mach-O file: \\t%s\\n", strFile.c_str());',
-                '\t\t\t}',
-                '\t\t}',
-                '\t}',
-            ])
-            new_sign_files = '\n'.join([
-                '\tif (jvNode.has("files")) {',
-                '\t\tconst size_t nFiles = jvNode["files"].size();',
-                '\t\tif (nFiles >= 2) {',
-                '\t\t\tvector<string> signPaths;',
-                '\t\t\tsignPaths.reserve(nFiles);',
-                '\t\t\tfor (size_t i = 0; i < nFiles; i++) { signPaths.push_back(jvNode["files"][i]); }',
-                '\t\t\tstd::atomic<size_t> nextFile{0};',
-                '\t\t\tstd::atomic<bool> failed{false};',
-                '\t\t\tunsigned int hw = std::thread::hardware_concurrency();',
-                '\t\t\tunsigned int nThreads = std::min<unsigned int>((unsigned int)nFiles, std::min<unsigned int>(std::max<unsigned int>(2u, hw ? hw : 4u), 6u));',
-                '\t\t\tvector<std::thread> workers;',
-                '\t\t\tworkers.reserve(nThreads);',
-                '\t\t\tfor (unsigned int t = 0; t < nThreads; t++) {',
-                '\t\t\t\tworkers.emplace_back([&]() {',
-                '\t\t\t\t\twhile (!failed.load(std::memory_order_relaxed)) {',
-                '\t\t\t\t\t\tsize_t idx = nextFile.fetch_add(1, std::memory_order_relaxed);',
-                '\t\t\t\t\t\tif (idx >= nFiles) break;',
-                '\t\t\t\t\t\tconst string& strFile = signPaths[idx];',
-                '\t\t\t\t\t\tZMachO macho;',
-                '\t\t\t\t\t\tif (macho.InitV("%s/%s", m_strAppFolder.c_str(), strFile.c_str())) {',
-                '\t\t\t\t\t\t\tif (!macho.Sign(m_pSignAsset, m_bForceSign, "", "", "", "")) {',
-                '\t\t\t\t\t\t\t\tfailed.store(true, std::memory_order_relaxed);',
-                '\t\t\t\t\t\t\t\tbreak;',
-                '\t\t\t\t\t\t\t}',
-                '\t\t\t\t\t\t}',
-                '\t\t\t\t\t}',
-                '\t\t\t\t});',
-                '\t\t\t}',
-                '\t\t\tfor (auto& w : workers) { w.join(); }',
-                '\t\t\tif (failed.load(std::memory_order_relaxed)) return false;',
-                '\t\t} else {',
-                '\t\t\tfor (size_t i = 0; i < nFiles; i++) {',
-                '\t\t\t\tstring strFile = jvNode["files"][i];',
-                '\t\t\t\tZLog::PrintV(">>> SignFile: \\t%s\\n", strFile.c_str());',
-                '\t\t\t\tZMachO macho;',
-                '\t\t\t\tif (macho.InitV("%s/%s", m_strAppFolder.c_str(), strFile.c_str())) {',
-                '\t\t\t\t\tif (!macho.Sign(m_pSignAsset, m_bForceSign, "", "", "", "")) return false;',
-                '\t\t\t\t} else {',
-                '\t\t\t\t\tZLog::WarnV(">>> Warning: Skipping non-Mach-O file: \\t%s\\n", strFile.c_str());',
-                '\t\t\t\t}',
-                '\t\t\t}',
-                '\t\t}',
-                '\t}',
-            ])
-            if old_sign_files in b24:
-                b24 = b24.replace(old_sign_files, new_sign_files, 1)
-                bnd24.write_text(b24, encoding='utf-8')
-                prep_z24 = Path('Tools/Prepare_Zsign.py')
-                if prep_z24.exists():
-                    new_sha24 = hashlib.sha256(bnd24.read_bytes()).hexdigest()
-                    pz24 = prep_z24.read_text(encoding='utf-8')
-                    if new_sha24 not in pz24:
-                        pz24 = pz24.replace('if current in (AFTER, IDENTITY_FIXED', f"if current in (AFTER, IDENTITY_FIXED, '{new_sha24}'", 1)
-                        prep_z24.write_text(pz24, encoding='utf-8')
-                print('Enabled multi-core parallel dylib signing in Zsign/src/bundle.cpp + synced Prepare_Zsign.py.')
+        # 24b. Zsign/src/bundle.cpp: Keep SignNode Mach-O signing sequential & race-free (multi-core speed comes safely from #11b HW SHA, #11c parallel CodeResources, #23a multi-core CodeSlots)
 
         # 24c. XSignIPAExtractor.swift: ASCII fast-path key normalization (eliminates 10,000+ slow CFString normalizations per IPA)
         ext24 = Path('Feather/Utilities/XSignIPAExtractor.swift')
@@ -2938,7 +3155,7 @@ jobs:
 
             private let storageKey = "xsign.notif.noticeHistory"
             private let maxItems = 50
-            private let endpointURL = URL(string: "https://xsign-unified-gateway.313ipablack.workers.dev/notice/latest")!
+            private var endpointURL: URL? { URL(string: "https://xsign-unified-gateway.313ipablack.workers.dev/notice/latest") }
 
             init() {
                 loadLocal()
@@ -2973,7 +3190,8 @@ jobs:
                 defer { isLoading = false }
 
                 do {
-                    var request = URLRequest(url: endpointURL)
+                    guard let epURL = endpointURL else { return }
+                    var request = URLRequest(url: epURL)
                     request.timeoutInterval = 12
                     request.cachePolicy = .reloadIgnoringLocalCacheData
                     let (data, response) = try await URLSession.shared.data(for: request)
@@ -3239,11 +3457,11 @@ jobs:
                 fa = fa.replace(anchor, deep_link_block, 1)
 
             # 2. Schedule certificate expiry reminders automatically on launch inside AppDelegate
-            delegate_anchor = "UNUserNotificationCenter.current().delegate = self"
+            delegate_anchor = ".receive(on: DispatchQueue.main).sink { [weak self] _ in"
             if "XSignCertExpiryScheduler.shared.rescheduleAll()" not in fa and delegate_anchor in fa:
                 fa = fa.replace(
                     delegate_anchor,
-                    delegate_anchor + "\n        XSignCertExpiryScheduler.shared.rescheduleAll()",
+                    delegate_anchor + "\n                XSignCertExpiryScheduler.shared.rescheduleAll()",
                     1,
                 )
 

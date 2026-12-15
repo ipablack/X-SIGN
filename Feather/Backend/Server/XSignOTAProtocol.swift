@@ -17,7 +17,7 @@ enum XSignOTAError: LocalizedError {
 }
 
 enum XSignOTAInstallMode: String, CaseIterable, Sendable {
-    case palera, xsignDirect
+    case xsignDirect, palera
 
     static let storageKey = "XSign.installationMode"
     static var selected: Self {
@@ -26,7 +26,7 @@ enum XSignOTAInstallMode: String, CaseIterable, Sendable {
 
     static func resolve(_ value: String?) -> Self {
         if value == "xsignDomain" { return .xsignDirect }
-        return value.flatMap(Self.init(rawValue:)) ?? .palera
+        return value.flatMap(Self.init(rawValue:)) ?? .xsignDirect
     }
 
     var title: String {

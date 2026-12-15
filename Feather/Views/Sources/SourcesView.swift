@@ -2380,27 +2380,6 @@ final class AutoSignPipelineManager: ObservableObject {
         var options = OptionsManager.shared.options
         options.signingOption = .default
         options.removeProvisioning = false
-        if let provisionURL = Storage.shared.getFile(.provision, from: cert),
-           let rawData = try? Data(contentsOf: provisionURL),
-           let start = rawData.range(of: Data("<?xml".utf8)),
-           let end = rawData.range(of: Data("</plist>".utf8), in: start.lowerBound..<rawData.endIndex),
-           let plist = try? PropertyListSerialization.propertyList(
-               from: rawData.subdata(in: start.lowerBound..<end.upperBound), format: nil
-           ) as? [String: Any],
-           let entitlements = plist["Entitlements"] as? [String: Any],
-           let appID = entitlements["application-identifier"] as? String,
-           let dotIndex = appID.firstIndex(of: ".") {
-            let pattern = String(appID[appID.index(after: dotIndex)...])
-            let current = options.appIdentifier ?? importedApp.identifier ?? ""
-            if pattern.hasSuffix("*") {
-                let prefix = String(pattern.dropLast())
-                if !prefix.isEmpty, (!current.hasPrefix(prefix) || current.count <= prefix.count) {
-                    options.appIdentifier = prefix + (current.isEmpty ? "app" : current)
-                }
-            } else if !pattern.isEmpty, current != pattern {
-                options.appIdentifier = pattern
-            }
-        }
         FR.signPackageFileWithResult(importedApp, using: options, icon: nil, certificate: cert) { [weak self] result in
             guard let self else { return }
             XSignSecurityEnforcer.shared.evaluateNetworkSecurity()

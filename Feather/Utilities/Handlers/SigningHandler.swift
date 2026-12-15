@@ -248,7 +248,8 @@ extension SigningHandler {
         try XSignAppMetadata.apply(name: options.appName, bundleIdentifier: options.appIdentifier,
             version: options.appVersion, to: infoDictionary)
 
-		try infoDictionary.write(to: app.appendingPathComponent("Info.plist"))
+		let infoData = try PropertyListSerialization.data(fromPropertyList: infoDictionary, format: .binary, options: 0)
+		try infoData.write(to: app.appendingPathComponent("Info.plist"), options: .atomic)
 	}
 	
 	private func _modifyDict(using infoDictionary: NSMutableDictionary, for image: UIImage, to app: URL) async throws {
@@ -287,7 +288,8 @@ extension SigningHandler {
         infoDictionary["CFBundleIcons~iphone"] = cfBundleIcons
         infoDictionary["CFBundleIcons~ipad"] = cfBundleIconsIpad
 		
-		try infoDictionary.write(to: app.appendingPathComponent("Info.plist"))
+		let infoData = try PropertyListSerialization.data(fromPropertyList: infoDictionary, format: .binary, options: 0)
+		try infoData.write(to: app.appendingPathComponent("Info.plist"), options: .atomic)
 	}
 	
 	private func _modifyLocalesForName(_ name: String, for app: URL) async throws {
@@ -299,11 +301,15 @@ extension SigningHandler {
 			let plistURL = bundleURL.appendingPathComponent("InfoPlist.strings")
 			
             guard _fileManager.fileExists(atPath: plistURL.path) else { continue }
-            let dictionary = try XSignAppMetadata.readInfo(at: plistURL)
-			
-			dictionary["CFBundleDisplayName"] = name
-            dictionary["CFBundleName"] = name
-            try dictionary.write(to: plistURL)
+            do {
+                let dictionary = try XSignAppMetadata.readInfo(at: plistURL)
+                dictionary["CFBundleDisplayName"] = name
+                dictionary["CFBundleName"] = name
+                let locData = try PropertyListSerialization.data(fromPropertyList: dictionary, format: .binary, options: 0)
+                try locData.write(to: plistURL, options: .atomic)
+            } catch {
+                continue
+            }
 		}
 	}
 	
@@ -375,7 +381,10 @@ extension SigningHandler {
 				infoDict["NSExtension"] = extensionDict
 			}
 			
-            if didChange { try infoDict.write(to: infoPlistURL) }
+            if didChange {
+                let pluginData = try PropertyListSerialization.data(fromPropertyList: infoDict, format: .binary, options: 0)
+                try pluginData.write(to: infoPlistURL, options: .atomic)
+            }
 		}
 	}
 	
@@ -489,38 +498,37 @@ extension SigningHandler {
 		let additionsDictionary: [String: Any] = binaryEntitlementsDict
 
 		
-		// replaces wildcards in base entitlements with new application id
-		// aggressive approach though, lets just hope this works :)
-		if let ourBundleIdentifer {
-			func replaceWildcards(in value: Any, with newAppID: String) -> Any {
-				if let stringValue = value as? String {
+		func unwrapPlistValue(_ value: Any, replacingWildcard newAppID: String?) -> Any? {
+			if let anyCodable = value as? AnyCodable {
+				return unwrapPlistValue(anyCodable.value, replacingWildcard: newAppID)
+			} else if value is NSNull {
+				return nil
+			} else if let stringValue = value as? String {
+				if let newAppID {
 					return stringValue.replacingOccurrences(of: "*", with: newAppID)
-				} else if let arrayValue = value as? [Any] {
-					return arrayValue.map { replaceWildcards(in: $0, with: newAppID) }
-				} else if let dictValue = value as? [String: Any] {
-					return dictValue.mapValues { replaceWildcards(in: $0, with: newAppID) }
-				} else if let anyCodable = value as? AnyCodable {
-					let substituted = replaceWildcards(in: anyCodable.value, with: newAppID)
-					return AnyCodable(substituted)
 				}
+				return stringValue
+			} else if let arrayValue = value as? [Any] {
+				return arrayValue.compactMap { unwrapPlistValue($0, replacingWildcard: newAppID) }
+			} else if let dictValue = value as? [String: Any] {
+				var out: [String: Any] = [:]
+				for (k, v) in dictValue {
+					if let clean = unwrapPlistValue(v, replacingWildcard: newAppID) {
+						out[k] = clean
+					}
+				}
+				return out
+			} else if value is Bool || value is Int || value is Int64 || value is Double || value is Float || value is Data || value is Date || value is NSNumber {
 				return value
 			}
-			
-			baseDictionary = baseDictionary.reduce(into: [:]) { result, entry in
-				let (key, value) = entry
+			return nil
+		}
 
-				if 
-					key == "com.apple.developer.associated-domains" ||
-					key == "application.identifier"
-				{
-					result[key] = value
-					return
-				}
-
-				result[key] = replaceWildcards(
-					in: value,
-					with: ourBundleIdentifer
-				)
+		baseDictionary = baseDictionary.reduce(into: [:]) { result, entry in
+			let (key, value) = entry
+			let preserveWildcard = (key == "com.apple.developer.associated-domains" || key == "application-identifier")
+			if let clean = unwrapPlistValue(value, replacingWildcard: preserveWildcard ? nil : ourBundleIdentifer) {
+				result[key] = clean
 			}
 		}
 		
@@ -552,6 +560,9 @@ extension SigningHandler {
 			baseDictionary["keychain-access-groups"] = updatedGroups
 		}
 		
+		guard PropertyListSerialization.propertyList(baseDictionary, isValidFor: .xml) else {
+			return
+		}
 		let plistData = try PropertyListSerialization.data(
 			fromPropertyList: baseDictionary,
 			format: .xml,

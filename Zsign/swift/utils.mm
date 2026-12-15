@@ -22,35 +22,38 @@
 using namespace std;
 
 bool p12_password_check(NSString *file, NSString *pass) {
-	const std::string strFile = [file cStringUsingEncoding:NSUTF8StringEncoding];
-	const std::string strPass = [pass cStringUsingEncoding:NSUTF8StringEncoding];
-	
+	if (!file) { return false; }
+	const char *cFile = [file UTF8String];
+	const char *cPass = pass ? [pass UTF8String] : "";
+	if (!cFile || !cPass) { return false; }
+	const std::string strFile(cFile);
+	const std::string strPass(cPass);
+
 	BIO *bio = BIO_new_file(strFile.c_str(), "rb");
 	if (!bio) {
 		NSLog(@"Failed to open .p12 file");
 		return false;
 	}
-	
+
 	OSSL_PROVIDER_load(NULL, "legacy");
-	
+
 	PKCS12 *p12 = d2i_PKCS12_bio(bio, NULL);
 	BIO_free(bio);
-	
+
 	if (!p12) {
 		NSLog(@"Failed to parse PKCS12");
 		return false;
 	}
-	
-	if( PKCS12_verify_mac(p12, NULL, 0) ) {
-		return true;
-	} else if( PKCS12_verify_mac(p12, strPass.c_str(), -1) ) {
-		return true;
-	} else {
-		return false;
+
+	bool ok = false;
+	if (PKCS12_verify_mac(p12, NULL, 0)) {
+		ok = true;
+	} else if (PKCS12_verify_mac(p12, strPass.c_str(), -1)) {
+		ok = true;
 	}
-	
+
 	PKCS12_free(p12);
-	return false;
+	return ok;
 }
 
 // This is fucking bullshit IMO.
@@ -62,13 +65,20 @@ bool p12_password_check(NSString *file, NSString *pass) {
 //
 // TODO: FIX
 void password_check_fix(NSString *path) {
-	string strProvisionFile = [path cStringUsingEncoding:NSUTF8StringEncoding];
+	if (!path) return;
+	const char *cPath = [path UTF8String];
+	if (!cPath) return;
+	string strProvisionFile(cPath);
 	string strProvisionData;
-	ZFile::ReadFile(strProvisionFile.c_str(), strProvisionData);
-	
+	if (!ZFile::ReadFile(strProvisionFile.c_str(), strProvisionData) || strProvisionData.empty()) return;
+
 	BIO *in = BIO_new(BIO_s_mem());
-	OPENSSL_assert((size_t)BIO_write(in, strProvisionData.data(), (int)strProvisionData.size()) == strProvisionData.size());
-	d2i_CMS_bio(in, NULL);
+	if (!in) return;
+	if ((size_t)BIO_write(in, strProvisionData.data(), (int)strProvisionData.size()) == strProvisionData.size()) {
+		CMS_ContentInfo *cms = d2i_CMS_bio(in, NULL);
+		if (cms) CMS_ContentInfo_free(cms);
+	}
+	BIO_free(in);
 }
 
 void password_check_fix_free(NSString *path) {

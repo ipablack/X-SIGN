@@ -199,16 +199,20 @@ int zsign(
 	vector<string> arrDylibFiles;
 	vector<string> arrDisDylibFiles;
 	
-	strPKeyFile = [key cStringUsingEncoding:NSUTF8StringEncoding];
-	strProvFile = [prov cStringUsingEncoding:NSUTF8StringEncoding];
-	strPassword = [pass cStringUsingEncoding:NSUTF8StringEncoding];
-	strEntitleFile = [entitlement cStringUsingEncoding:NSUTF8StringEncoding];
-	
-	strBundleId = [bundleid cStringUsingEncoding:NSUTF8StringEncoding];
-	strDisplayName = [displayname cStringUsingEncoding:NSUTF8StringEncoding];
-	strBundleVersion = [bundleversion cStringUsingEncoding:NSUTF8StringEncoding];
-	
-	string strPath = [app cStringUsingEncoding:NSUTF8StringEncoding];
+	auto safeStr = [](NSString *s) -> string {
+		const char *c = s ? [s UTF8String] : nullptr;
+		return c ? string(c) : string();
+	};
+	strPKeyFile = safeStr(key);
+	strProvFile = safeStr(prov);
+	strPassword = safeStr(pass);
+	strEntitleFile = safeStr(entitlement);
+
+	strBundleId = safeStr(bundleid);
+	strDisplayName = safeStr(displayname);
+	strBundleVersion = safeStr(bundleversion);
+
+	string strPath = safeStr(app);
 	if (!ZFile::IsFileExists(strPath.c_str())) {
 		ZLog::ErrorV(">>> Invalid path! %s\n", strPath.c_str());
 		return -1;
@@ -254,9 +258,16 @@ int checkCert(
 		return -1;
 	}
 		
-	strPKeyFile = [key cStringUsingEncoding:NSUTF8StringEncoding];
-	strProvFile = [prov cStringUsingEncoding:NSUTF8StringEncoding];
-	strPassword = [pass cStringUsingEncoding:NSUTF8StringEncoding];
+	const char *cKey = [key UTF8String];
+	const char *cProv = [prov UTF8String];
+	const char *cPass = [pass UTF8String];
+	if (!cKey || !cProv || !cPass) {
+		completionHandler(2, nil, @"Invalid UTF-8 path or password.");
+		return -1;
+	}
+	strPKeyFile = cKey;
+	strProvFile = cProv;
+	strPassword = cPass;
 
 	__block ZSignAsset zsa;
 		
@@ -317,16 +328,46 @@ int checkCert(
 		return -6;
 	}
 	
+	NSString *uriString = (uri->data && uri->length > 0)
+		? [[NSString alloc] initWithBytes:uri->data length:(NSUInteger)uri->length encoding:NSUTF8StringEncoding]
+		: nil;
+	NSURL *ocspURL = uriString ? [NSURL URLWithString:uriString] : nil;
+	if (!ocspURL) {
+		if (aia) { sk_ACCESS_DESCRIPTION_pop_free(aia, ACCESS_DESCRIPTION_free); }
+		X509_free(issuer);
+		BIO_free(brother1);
+		completionHandler(2, nil, @"Invalid OCSP URI in certificate.");
+		return -6;
+	}
+
 	OCSP_REQUEST* req = OCSP_REQUEST_new();
+	OCSP_CERTID* req_id = req ? OCSP_cert_to_id(nullptr, (X509*)cert, issuer) : nullptr;
+	if (!req || !req_id || !OCSP_request_add0_id(req, req_id)) {
+		if (req_id && !req) { OCSP_CERTID_free(req_id); }
+		if (req) { OCSP_REQUEST_free(req); }
+		if (aia) { sk_ACCESS_DESCRIPTION_pop_free(aia, ACCESS_DESCRIPTION_free); }
+		X509_free(issuer);
+		BIO_free(brother1);
+		completionHandler(2, nil, @"Failed to build OCSP request.");
+		return -7;
+	}
 	OCSP_CERTID* cert_id = OCSP_cert_to_id(nullptr, (X509*)cert, issuer);
-	OCSP_request_add0_id(req, cert_id);
-	cert_id = OCSP_cert_to_id(nullptr, (X509*)cert, issuer);
 	unsigned char* der = 0;
 	int len = i2d_OCSP_REQUEST(req, &der);
-	
-	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:[NSString stringWithUTF8String:(const char *)uri->data]]];
+	if (len <= 0 || !der) {
+		if (der) { OPENSSL_free(der); }
+		if (cert_id) { OCSP_CERTID_free(cert_id); }
+		OCSP_REQUEST_free(req);
+		if (aia) { sk_ACCESS_DESCRIPTION_pop_free(aia, ACCESS_DESCRIPTION_free); }
+		X509_free(issuer);
+		BIO_free(brother1);
+		completionHandler(2, nil, @"Failed to encode OCSP request.");
+		return -7;
+	}
+
+	NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:ocspURL];
 	[request setHTTPMethod:@"POST"];
-	[request setHTTPBody:[NSData dataWithBytes:der length:len]];
+	[request setHTTPBody:[NSData dataWithBytes:der length:(NSUInteger)len]];
 	[request setValue:@"application/ocsp-request" forHTTPHeaderField:@"Content-Type"];
 	[request setValue:@"application/ocsp-response" forHTTPHeaderField:@"Accept"];
 	

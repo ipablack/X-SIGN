@@ -1,7 +1,7 @@
 import SwiftUI
 
 struct InstallationView: View {
-    @AppStorage(XSignOTAInstallMode.storageKey) private var savedMode = XSignOTAInstallMode.palera.rawValue
+    @AppStorage(XSignOTAInstallMode.storageKey) private var savedMode = XSignOTAInstallMode.xsignDirect.rawValue
 
     private var mode: Binding<XSignOTAInstallMode> {
         Binding(

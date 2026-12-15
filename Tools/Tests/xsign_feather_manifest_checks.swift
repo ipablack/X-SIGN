@@ -89,10 +89,11 @@ struct FeatherManifestChecks {
         let session = URLSession(configuration: config)
         defer { session.invalidateAndCancel() }
 
-        precondition(XSignOTAInstallMode.resolve(nil) == .palera)
-        precondition(XSignOTAInstallMode.resolve("automatic") == .palera)
+        precondition(XSignOTAInstallMode.resolve(nil) == .xsignDirect)
+        precondition(XSignOTAInstallMode.resolve("automatic") == .xsignDirect)
         precondition(XSignOTAInstallMode.resolve("xsignDomain") == .xsignDirect)
-        precondition(XSignOTAInstallMode.resolve("semiLocal") == .palera)
+        precondition(XSignOTAInstallMode.resolve("semiLocal") == .xsignDirect)
+        precondition(XSignOTAInstallMode.resolve("palera") == .palera)
 
         for (mode, host, path) in [(XSignOTAInstallMode.palera, "api.palera.in", "/genPlist"),
                                   (.xsignDirect, "x-sign.web.app", "/native/manifest.plist")] {

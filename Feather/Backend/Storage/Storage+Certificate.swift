@@ -67,19 +67,24 @@ extension Storage {
 	}
 	
 	func revokagedCertificate(for cert: CertificatePair) {
-		guard !cert.revoked else { return }
-		
-        guard let password = try? signingPassword(for: cert) else { return }
+		guard !cert.isDeleted, cert.managedObjectContext != nil, !cert.revoked else { return }
+		guard let provisionPath = Storage.shared.getFile(.provision, from: cert)?.path,
+		      let p12Path = Storage.shared.getFile(.certificate, from: cert)?.path,
+		      !provisionPath.isEmpty, !p12Path.isEmpty,
+		      let password = try? signingPassword(for: cert) else { return }
+		let objectID = cert.objectID
 		Zsign.checkRevokage(
-			provisionPath: Storage.shared.getFile(.provision, from: cert)?.path ?? "",
-			p12Path: Storage.shared.getFile(.certificate, from: cert)?.path ?? "",
+			provisionPath: provisionPath,
+			p12Path: p12Path,
 			p12Password: password
-		) { (status, _, _) in
-			if status == 1 {
-				DispatchQueue.main.async {
-					cert.revoked = true
-					self.saveContext()
-				}
+		) { [weak self] (status, _, _) in
+			guard status == 1 else { return }
+			DispatchQueue.main.async {
+				guard let self,
+				      let liveCert = try? self.context.existingObject(with: objectID) as? CertificatePair,
+				      !liveCert.isDeleted else { return }
+				liveCert.revoked = true
+				self.saveContext()
 			}
 		}
 	}

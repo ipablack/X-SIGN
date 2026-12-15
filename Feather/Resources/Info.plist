@@ -77,7 +77,11 @@
 	<key>UIFileSharingEnabled</key>
 	<false/>
 	<key>UILaunchScreen</key>
-	<false/>
+	<dict/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>يستخدم XSign الشبكة المحلية لتثبيت التطبيقات الموقعة على جهازك بأمان.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>يحتاج XSign إلى الوصول لمكتبة الصور لاختيار أيقونات التطبيقات.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

@@ -4,6 +4,11 @@
 #include "openssl.h"
 #include "signing.h"
 #include <openssl/sha.h>
+#include <thread>
+#include <algorithm>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 void ZSign::_DERLength(string& strBlob, uint64_t uLength)
 {
@@ -569,25 +574,38 @@ bool ZSign::SlotBuildCodeDirectory(bool bAlternate,
 	if (NULL != pCodeSlotsData && (uCodeSlotsDataLength == uCodeSlots * cdHeader.hashSize)) { //use exists
 		strOutput.append((const char*)pCodeSlotsData, uCodeSlotsDataLength);
 	} else {
-		uint8_t hash[32]; // large enough for both SHA1 (20) and SHA256 (32)
-		for (uint32_t i = 0; i < uPages; i++) {
-			if (1 == cdHeader.hashType) {
-				::SHA1(pCodeBase + uPageSize * i, uPageSize, hash);
-				strOutput.append((const char*)hash, 20);
-			} else {
-				::SHA256(pCodeBase + uPageSize * i, uPageSize, hash);
-				strOutput.append((const char*)hash, 32);
+		const size_t baseOut = strOutput.size();
+		const size_t hSize = cdHeader.hashSize;
+		strOutput.resize(baseOut + (size_t)uCodeSlots * hSize);
+		uint8_t* dst = (uint8_t*)&strOutput[baseOut];
+		auto hashPage = [&](uint32_t idx, uint32_t len) {
+			const uint8_t* src = pCodeBase + (size_t)uPageSize * idx;
+			uint8_t* out = dst + (size_t)idx * hSize;
+#ifdef __APPLE__
+			if (1 == cdHeader.hashType) { CC_SHA1(src, (CC_LONG)len, out); }
+			else { CC_SHA256(src, (CC_LONG)len, out); }
+#else
+			if (1 == cdHeader.hashType) { ::SHA1(src, len, out); }
+			else { ::SHA256(src, len, out); }
+#endif
+		};
+		if (uPages >= 256) {
+			unsigned int hw = std::thread::hardware_concurrency();
+			unsigned int nThreads = std::min<unsigned int>(std::max<unsigned int>(2u, hw ? hw : 4u), 6u);
+			vector<std::thread> pool;
+			pool.reserve(nThreads);
+			for (unsigned int t = 0; t < nThreads; t++) {
+				pool.emplace_back([&, t]() {
+					uint32_t start = (uint32_t)(((uint64_t)uPages * t) / nThreads);
+					uint32_t end = (uint32_t)(((uint64_t)uPages * (t + 1)) / nThreads);
+					for (uint32_t i = start; i < end; i++) { hashPage(i, uPageSize); }
+				});
 			}
+			for (auto& th : pool) { th.join(); }
+		} else {
+			for (uint32_t i = 0; i < uPages; i++) { hashPage(i, uPageSize); }
 		}
-		if (uRemain > 0) {
-			if (1 == cdHeader.hashType) {
-				::SHA1(pCodeBase + uPageSize * uPages, uRemain, hash);
-				strOutput.append((const char*)hash, 20);
-			} else {
-				::SHA256(pCodeBase + uPageSize * uPages, uRemain, hash);
-				strOutput.append((const char*)hash, 32);
-			}
-		}
+		if (uRemain > 0) { hashPage(uPages, uRemain); }
 	}
 
 	return true;

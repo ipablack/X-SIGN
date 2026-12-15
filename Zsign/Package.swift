@@ -59,7 +59,8 @@ let package = Package(
 			cxxSettings: [
 				.headerSearchPath("src"),
 				.headerSearchPath("src/common"),
-				.unsafeFlags(["-std=c++17"])
+				.unsafeFlags(["-std=c++17", "-O3"], .when(configuration: .release)),
+				.unsafeFlags(["-std=c++17"], .when(configuration: .debug))
 			],
 			linkerSettings: [
 				.linkedFramework("OpenSSL"),

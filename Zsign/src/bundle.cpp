@@ -1,3 +1,6 @@
+#include <thread>
+#include <atomic>
+#include <algorithm>
 #include "bundle.h"
 #include "base64.h"
 #include "common.h"
@@ -182,6 +185,37 @@ bool ZBundle::GenerateCodeResources(const string& strFolder, jvalue& jvCodeRes)
 	jvCodeRes["files"] = jvalue(jvalue::E_OBJECT);
 	jvCodeRes["files2"] = jvalue(jvalue::E_OBJECT);
 
+	vector<string> vecHashKeys;
+	vecHashKeys.reserve(setFiles.size());
+	for (const string& k : setFiles) {
+		if (m_bRemoveProvision && k == "embedded.mobileprovision") {
+			continue;
+		}
+		vecHashKeys.push_back(k);
+	}
+	const size_t totalHashFiles = vecHashKeys.size();
+	vector<string> vecSHA1(totalHashFiles);
+	vector<string> vecSHA256(totalHashFiles);
+	if (totalHashFiles >= 8) {
+		unsigned int hw = std::thread::hardware_concurrency();
+		unsigned int numThreads = std::min<unsigned int>(std::max<unsigned int>(4u, hw ? hw : 6u), 8u);
+		std::atomic<size_t> nextIdx{0};
+		vector<std::thread> workers;
+		workers.reserve(numThreads);
+		for (unsigned int t = 0; t < numThreads; t++) {
+			workers.emplace_back([&]() {
+				while (true) {
+					size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+					if (idx >= totalHashFiles) break;
+					string strHashFile = strFolder + "/" + vecHashKeys[idx];
+					ZSHA::SHABase64File(strHashFile.c_str(), vecSHA1[idx], vecSHA256[idx]);
+				}
+			});
+		}
+		for (auto& w : workers) { w.join(); }
+	}
+	size_t hashCursor = 0;
+
 	for (string strKey : setFiles) {
 		if (m_bRemoveProvision && strKey == "embedded.mobileprovision") {
 			string strProvFile = strFolder + "/embedded.mobileprovision";
@@ -193,7 +227,13 @@ bool ZBundle::GenerateCodeResources(const string& strFolder, jvalue& jvCodeRes)
 		string strFile = strFolder + "/" + strKey;
 		string strSHA1Base64;
 		string strSHA256Base64;
-		ZSHA::SHABase64File(strFile.c_str(), strSHA1Base64, strSHA256Base64);
+		if (totalHashFiles >= 8) {
+			strSHA1Base64 = std::move(vecSHA1[hashCursor]);
+			strSHA256Base64 = std::move(vecSHA256[hashCursor]);
+			hashCursor++;
+		} else {
+			ZSHA::SHABase64File(strFile.c_str(), strSHA1Base64, strSHA256Base64);
+		}
 
 #ifdef _WIN32
 		strKey = ic.A2U8(strKey);

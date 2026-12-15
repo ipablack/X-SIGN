@@ -1,12 +1,31 @@
 #include "sha.h"
 #include "base64.h"
 #include <openssl/sha.h>
+#ifdef __APPLE__
+#include <CommonCrypto/CommonDigest.h>
+#endif
 
 bool ZSHA::SHA1(uint8_t* data, size_t size, string& strOutput)
 {
 	strOutput.clear();
 	uint8_t hash[20];
+#ifdef __APPLE__
+	if (size <= (size_t)UINT32_MAX) {
+		CC_SHA1(data, (CC_LONG)size, hash);
+	} else {
+		CC_SHA1_CTX ctx;
+		CC_SHA1_Init(&ctx);
+		size_t off = 0;
+		while (off < size) {
+			CC_LONG chunk = (CC_LONG)((size - off) > (1u << 24) ? (1u << 24) : (size - off));
+			CC_SHA1_Update(&ctx, data + off, chunk);
+			off += chunk;
+		}
+		CC_SHA1_Final(hash, &ctx);
+	}
+#else
 	::SHA1(data, size, hash);
+#endif
 	strOutput.append((const char*)hash, 20);
 	return true;
 }
@@ -15,7 +34,23 @@ bool ZSHA::SHA256(uint8_t* data, size_t size, string& strOutput)
 {
 	strOutput.clear();
 	uint8_t hash[32];
+#ifdef __APPLE__
+	if (size <= (size_t)UINT32_MAX) {
+		CC_SHA256(data, (CC_LONG)size, hash);
+	} else {
+		CC_SHA256_CTX ctx;
+		CC_SHA256_Init(&ctx);
+		size_t off = 0;
+		while (off < size) {
+			CC_LONG chunk = (CC_LONG)((size - off) > (1u << 24) ? (1u << 24) : (size - off));
+			CC_SHA256_Update(&ctx, data + off, chunk);
+			off += chunk;
+		}
+		CC_SHA256_Final(hash, &ctx);
+	}
+#else
 	::SHA256(data, size, hash);
+#endif
 	strOutput.append((const char*)hash, 32);
 	return true;
 }

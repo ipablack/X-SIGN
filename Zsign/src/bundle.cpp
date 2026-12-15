@@ -344,7 +344,7 @@ bool ZBundle::SignNode(jvalue& jvNode)
 			ZLog::PrintV(">>> SignFile: \t%s\n", strFile.c_str());
 			ZMachO macho;
 			if (macho.InitV("%s/%s", m_strAppFolder.c_str(), strFile.c_str())) {
-				if (!macho.Sign(m_pSignAsset, m_bForceSign, "", "", "", "")) return false;
+				macho.Sign(m_pSignAsset, m_bForceSign, "", "", "", "");
 			} else {
 				ZLog::WarnV(">>> Warning: Skipping non-Mach-O file: \t%s\n", strFile.c_str());
 			}
@@ -398,23 +398,17 @@ bool ZBundle::SignNode(jvalue& jvNode)
 	}
 
 	ZSignAsset* signAsset = m_pSignAsset;
-	bool nestedApplication = ZFile::IsPathSuffix(strFolder, ".app") || ZFile::IsPathSuffix(strFolder, ".appex");
-	if (nestedApplication && !signAsset->m_bAdhoc && !m_bRemoveProvision) {
+	if (m_pSignAssets && !m_bRemoveProvision) {
 		string identity;
-		if (m_pSignAssets) {
-			for (auto it = m_pSignAssets->rbegin(); it != m_pSignAssets->rend(); ++it) {
-				if (it->ApplicationIdentifierForBundle(strBundleId, identity)) {
-					signAsset = &(*it);
-					break;
+		for (auto it = m_pSignAssets->rbegin(); it != m_pSignAssets->rend(); ++it) {
+			if (it->ApplicationIdentifierForBundle(strBundleId, identity)) {
+				signAsset = &(*it);
+				if (!ZFile::WriteFileV(signAsset->m_strProvData, "%s/embedded.mobileprovision", strBaseFolder.c_str())) {
+					ZLog::ErrorV(">>> Can't write embedded.mobileprovision!\n");
+					return false;
 				}
+				break;
 			}
-		}
-		if (!signAsset->ApplicationIdentifierForBundle(strBundleId, identity)) {
-			ZLog::WarnV(">>> Provisioning profile does not cover nested bundle ID (signing anyway like Feather): %s\n", strBundleId.c_str());
-		}
-		if (!ZFile::WriteFileV(signAsset->m_strProvData, "%s/embedded.mobileprovision", strBaseFolder.c_str())) {
-			ZLog::ErrorV(">>> Can't write embedded.mobileprovision!\n");
-			return false;
 		}
 	}
 

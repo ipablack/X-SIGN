@@ -154,7 +154,7 @@ jobs:
       run: |
         set -euo pipefail
         {
-          xsign_runner="${XSIGN_MACOS_RUNNER:-macos-26}"
+          xsign_runner="${XSIGN_MACOS_RUNNER:-macos-26-intel}"
           case "$xsign_runner" in
             macos-26-intel|macos-15-intel|macos-15|macos-14|macos-latest|macos-26) printf 'runner=%s\n' "$xsign_runner" >> "$GITHUB_OUTPUT" ;;
             *) printf '%s\n' '::error::XSIGN_MACOS_RUNNER must be macos-26-intel or macos-15-intel.'; exit 1 ;;

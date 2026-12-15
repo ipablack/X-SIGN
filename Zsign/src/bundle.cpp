@@ -390,7 +390,11 @@ bool ZBundle::SignNode(jvalue& jvNode)
 	ZMachO macho;
 	if (!macho.Init(strExePath.c_str())) {
 		ZLog::ErrorV(">>> Can't parse BundleExecute file! %s\n", strExePath.c_str());
+#if !TARGET_OS_IOS
 		return false;
+#else
+		return true;
+#endif
 	}
 
 	ZSignAsset* signAsset = m_pSignAsset;
@@ -406,8 +410,7 @@ bool ZBundle::SignNode(jvalue& jvNode)
 			}
 		}
 		if (!signAsset->ApplicationIdentifierForBundle(strBundleId, identity)) {
-			ZLog::ErrorV(">>> Provisioning profile does not cover nested bundle ID: %s\n", strBundleId.c_str());
-			return false;
+			ZLog::WarnV(">>> Provisioning profile does not cover nested bundle ID (signing anyway like Feather): %s\n", strBundleId.c_str());
 		}
 		if (!ZFile::WriteFileV(signAsset->m_strProvData, "%s/embedded.mobileprovision", strBaseFolder.c_str())) {
 			ZLog::ErrorV(">>> Can't write embedded.mobileprovision!\n");

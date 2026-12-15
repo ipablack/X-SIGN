@@ -339,9 +339,10 @@ bool ZArchO::BuildCodeSignature(ZSignAsset* pSignAsset,
 
 	string strEmptyEntitlements = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict/>\n</plist>\n";
 	string executableEntitlements;
-	if (IsExecute() && !pSignAsset->EntitlementsForBundle(strBundleId, executableEntitlements)) {
-		ZLog::ErrorV(">>> Provisioning entitlements do not match bundle ID: %s\n", strBundleId.c_str());
-		return false;
+	if (IsExecute()) {
+		if (!pSignAsset->EntitlementsForBundle(strBundleId, executableEntitlements)) {
+			executableEntitlements = pSignAsset->m_strEntitleData;
+		}
 	}
 	ZSign::SlotBuildRequirements(strBundleId, pSignAsset->m_strSubjectCN, strRequirementsSlot);
 	ZSign::SlotBuildEntitlements(IsExecute() ? executableEntitlements : strEmptyEntitlements, strEntitlementsSlot);

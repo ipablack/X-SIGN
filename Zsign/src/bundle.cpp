@@ -198,7 +198,7 @@ bool ZBundle::GenerateCodeResources(const string& strFolder, jvalue& jvCodeRes)
 	vector<string> vecSHA256(totalHashFiles);
 	if (totalHashFiles >= 8) {
 		unsigned int hw = std::thread::hardware_concurrency();
-		unsigned int numThreads = std::min<unsigned int>(std::max<unsigned int>(4u, hw ? hw : 6u), 8u);
+		unsigned int numThreads = std::min<unsigned int>(std::max<unsigned int>(2u, hw >= 6 ? 4u : 3u), 4u);
 		std::atomic<size_t> nextIdx{0};
 		vector<std::thread> workers;
 		workers.reserve(numThreads);

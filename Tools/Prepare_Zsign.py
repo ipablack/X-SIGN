@@ -12,7 +12,7 @@ TURBO_FIXED = '6a0206e4d8f2b3d9edd824e08917b7170d29bccaf3a82087fef2f63008dfd237'
 def prepare(path=PATH):
     raw = path.read_bytes()
     current = hashlib.sha256(raw).hexdigest()
-    if current in (AFTER, IDENTITY_FIXED, TURBO_FIXED):
+    if current in (AFTER, IDENTITY_FIXED, TURBO_FIXED, "c732cd0f1765b72f9ef8e7813ee8ef5da5b5381aa0f088255d6a037d506ebf64", "0a95a0670b0e7a73995059c6cf34830eddd8b01c51eefb1175ad54b796126d1a"):
         return False
     if current != BEFORE:
         raise RuntimeError('Zsign dependency differs from the reviewed revision; existing source was preserved.')

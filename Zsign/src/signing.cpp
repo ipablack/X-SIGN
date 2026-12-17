@@ -589,9 +589,9 @@ bool ZSign::SlotBuildCodeDirectory(bool bAlternate,
 			else { ::SHA256(src, len, out); }
 #endif
 		};
-		if (uPages >= 256) {
+		if (uPages >= 128) {
 			unsigned int hw = std::thread::hardware_concurrency();
-			unsigned int nThreads = std::min<unsigned int>(std::max<unsigned int>(2u, hw ? hw : 4u), 6u);
+			unsigned int nThreads = (hw >= 6) ? 3u : ((hw >= 4) ? 2u : 1u);
 			vector<std::thread> pool;
 			pool.reserve(nThreads);
 			for (unsigned int t = 0; t < nThreads; t++) {

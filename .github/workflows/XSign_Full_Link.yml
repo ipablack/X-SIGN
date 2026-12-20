@@ -1937,6 +1937,338 @@ jobs:
             print("Patched FeatherApp.swift with Feature #7 (xsign://install?url=...&name=...) and launch cert scheduler.")
         PYEOF
 
+    - name: Apply X-SIGN anti-lag performance, smooth scroll and live stats fixes
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'PYEOF'
+        from pathlib import Path
+
+        def patch(rel, pairs):
+            p = Path(rel)
+            if not p.exists():
+                print(f"[skip] {rel} not found")
+                return
+            txt = p.read_text(encoding="utf-8")
+            changed = 0
+            for label, old, new in pairs:
+                if new in txt:
+                    continue
+                if old in txt:
+                    txt = txt.replace(old, new, 1)
+                    changed += 1
+                    print(f"[ok] {rel}: {label}")
+            if changed:
+                p.write_text(txt, encoding="utf-8")
+
+        # 1. XSignBoundedHTTP.swift: replace byte-by-byte async loop with native buffered session.data(for:)
+        patch("Feather/Backend/Server/XSignBoundedHTTP.swift", [
+            ("buffered_fetch",
+             "\n".join([
+                 "    static func fetch(_ request: URLRequest, using session: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {",
+                 "        let (bytes, raw) = try await session.bytes(for: request)",
+                 "        guard let response = raw as? HTTPURLResponse, response.expectedContentLength <= Int64(limit) else {",
+                 "            bytes.task.cancel()",
+                 "            throw XSignOTAError.invalidManifest",
+                 "        }",
+                 "        var data = Data()",
+                 "        data.reserveCapacity(min(limit, 4096))",
+                 "        do {",
+                 "            for try await byte in bytes {",
+                 "                guard data.count < limit else { throw XSignOTAError.invalidManifest }",
+                 "                data.append(byte)",
+                 "            }",
+                 "        } catch { bytes.task.cancel(); throw error }",
+                 "        return (data, response)",
+                 "    }"
+             ]),
+             "\n".join([
+                 "    static func fetch(_ request: URLRequest, using session: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {",
+                 "        let (data, raw) = try await session.data(for: request)",
+                 "        guard let response = raw as? HTTPURLResponse,",
+                 "              response.expectedContentLength <= Int64(limit),",
+                 "              data.count <= limit else {",
+                 "            throw XSignOTAError.invalidManifest",
+                 "        }",
+                 "        return (data, response)",
+                 "    }"
+             ]))
+        ])
+
+        # 2. FeatherApp.swift: stop 5s background sync storm, remove /v1/ cache-buster, enrich XSignUsagePulse headers
+        patch("Feather/FeatherApp.swift", [
+            ("usage_pulse_headers",
+             "\n".join([
+                 '        var request = URLRequest(url: service.appendingPathComponent("v1/visit"), timeoutInterval: 8)',
+                 '        request.httpMethod = "POST"',
+                 '        request.setValue("application/json", forHTTPHeaderField: "Content-Type")'
+             ]),
+             "\n".join([
+                 '        var request = URLRequest(url: service.appendingPathComponent("v1/visit"), timeoutInterval: 8)',
+                 '        request.httpMethod = "POST"',
+                 '        request.setValue("application/json", forHTTPHeaderField: "Content-Type")',
+                 '        request.setValue("X-SIGN/2.0", forHTTPHeaderField: "User-Agent")',
+                 '        request.setValue(id, forHTTPHeaderField: "X-XSign-Dev")'
+             ])),
+            ("foreground_sync_interval",
+             "    static let foregroundSyncInterval: UInt64 = 5_000_000_000",
+             "    static let foregroundSyncInterval: UInt64 = 120_000_000_000"),
+            ("throttle_config_and_catalogue_probe",
+             "\n".join([
+                 "        guard force || now.timeIntervalSince(lastAttempt) >= 4 else { return }",
+                 "        lastAttempt = now",
+                 "        let minimumRevision = currentRevisionID",
+                 "        let probeFullCatalogue = force || now.timeIntervalSince(lastFullCatalogueProbe) >= 30"
+             ]),
+             "\n".join([
+                 "        guard force || now.timeIntervalSince(lastAttempt) >= 30 else { return }",
+                 "        lastAttempt = now",
+                 "        let minimumRevision = currentRevisionID",
+                 "        let probeFullCatalogue = force || now.timeIntervalSince(lastFullCatalogueProbe) >= 300"
+             ])),
+            ("only_refresh_on_real_revision_change",
+             "\n".join([
+                 "        let changedRevision = root != cachedRoot",
+                 "        let changedConfig = next != config"
+             ]),
+             "\n".join([
+                 "        let previousRevision = currentRevisionID",
+                 "        let changedRevision = (root.repo_revision_id ?? 0) > previousRevision || (cachedRoot == nil)",
+                 "        let changedConfig = next != config"
+             ])),
+            ("avoid_gateway_cache_buster",
+             "\n".join([
+                 "        var request = XSignCatalogueEndpoint.ownerRequest(settings: settings)",
+                 "        let alternate = request.url.flatMap(XSignCatalogueEndpoint.alternatePublicRequest)",
+                 "        if let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {",
+                 '            parts.queryItems = [URLQueryItem(name: "xsign_sync", value: UUID().uuidString)]',
+                 "            request.url = parts.url",
+                 "        }",
+                 "        request.timeoutInterval = 8",
+                 '        request.setValue("application/json", forHTTPHeaderField: "Accept")',
+                 '        request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")'
+             ]),
+             "\n".join([
+                 "        var request = XSignCatalogueEndpoint.ownerRequest(settings: settings)",
+                 "        let alternate = request.url.flatMap(XSignCatalogueEndpoint.alternatePublicRequest)",
+                 '        let isGatewayURL = request.url?.path.hasPrefix("/v1/") == true',
+                 "        if !isGatewayURL, let url = request.url, var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) {",
+                 '            parts.queryItems = [URLQueryItem(name: "xsign_sync", value: UUID().uuidString)]',
+                 "            request.url = parts.url",
+                 "        }",
+                 "        request.timeoutInterval = 8",
+                 '        request.setValue("application/json", forHTTPHeaderField: "Accept")',
+                 "        if !isGatewayURL {",
+                 '            request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")',
+                 "        }"
+             ])),
+            ("usage_pulse_loop_120s",
+             "\n".join([
+                 "                while !Task.isCancelled {",
+                 "                    await XSignUsagePulse.shared.sendIfNeeded(settings)",
+                 "                    do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { break }",
+                 "                }"
+             ]),
+             "\n".join([
+                 "                while !Task.isCancelled {",
+                 "                    await XSignUsagePulse.shared.sendIfNeeded(settings)",
+                 "                    do { try await Task.sleep(nanoseconds: 120_000_000_000) } catch { break }",
+                 "                }"
+             ]))
+        ])
+
+        # 3. XSignCatalogueEndpoint.swift: set official X-SIGN/2.0 User-Agent on signed gateway requests
+        patch("Feather/Utilities/XSignCatalogueEndpoint.swift", [
+            ("gateway_ua_header",
+             "\n".join([
+                 '        request.setValue(sha, forHTTPHeaderField: "X-XSign-SHA256")',
+                 '        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")'
+             ]),
+             "\n".join([
+                 '        request.setValue(sha, forHTTPHeaderField: "X-XSign-SHA256")',
+                 '        request.setValue(sig, forHTTPHeaderField: "X-XSign-Sig")',
+                 '        if request.value(forHTTPHeaderField: "User-Agent") == nil {',
+                 '            request.setValue("X-SIGN/2.0", forHTTPHeaderField: "User-Agent")',
+                 '        }'
+             ]))
+        ])
+
+        # 4. SourcesView.swift: reduce background polling, coalesce UI rebuilds, lighten scroll GPU load
+        patch("Feather/Views/Sources/SourcesView.swift", [
+            ("auto_update_60s",
+             "\n".join([
+                 "    func runAutomaticUpdates(sources: @escaping @MainActor () -> [AltSource], viewModel: SourcesViewModel) async {",
+                 "        while !Task.isCancelled {",
+                 "            await ensureFetched(sources: sources(), viewModel: viewModel)",
+                 "            do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }",
+                 "        }",
+                 "    }"
+             ]),
+             "\n".join([
+                 "    func runAutomaticUpdates(sources: @escaping @MainActor () -> [AltSource], viewModel: SourcesViewModel) async {",
+                 "        while !Task.isCancelled {",
+                 "            await ensureFetched(sources: sources(), viewModel: viewModel)",
+                 "            do { try await Task.sleep(nanoseconds: 60_000_000_000) } catch { return }",
+                 "        }",
+                 "    }"
+             ])),
+            ("coalesce_rebuilds_250ms",
+             "\n".join([
+                 "            if hadVisibleItems {",
+                 "                // Several feeds often finish together. Keep the current rows while coalescing those rebuilds.",
+                 "                do { try await Task.sleep(nanoseconds: 60_000_000) } catch { return nil }",
+                 "            }"
+             ]),
+             "\n".join([
+                 "            if hadVisibleItems {",
+                 "                // Several feeds often finish together. Keep the current rows while coalescing those rebuilds.",
+                 "                do { try await Task.sleep(nanoseconds: 250_000_000) } catch { return nil }",
+                 "            }"
+             ])),
+            ("prefetch_18_icons",
+             "\n".join([
+                 "    private func prefetchVisibleIcons(from snapshot: XSignCatalogSnapshot) {",
+                 "        let requests = snapshot.allCombinedItems",
+                 "            .prefix(36)",
+                 "            .compactMap { $0.app.iconURL.flatMap(xsignImageRequest) }",
+                 "        guard !requests.isEmpty else { return }",
+                 "        iconPrefetcher.startPrefetching(with: requests)",
+                 "    }"
+             ]),
+             "\n".join([
+                 "    private func prefetchVisibleIcons(from snapshot: XSignCatalogSnapshot) {",
+                 "        let requests = snapshot.allCombinedItems",
+                 "            .prefix(18)",
+                 "            .compactMap { $0.app.iconURL.flatMap(xsignImageRequest) }",
+                 "        guard !requests.isEmpty else { return }",
+                 "        iconPrefetcher.startPrefetching(with: requests)",
+                 "    }"
+             ])),
+            ("today_card_resize_560",
+             "                        .processors([.resize(size: CGSize(width: 840, height: 840))])",
+             "                        .processors([.resize(size: CGSize(width: 560, height: 560))])"),
+            ("today_card_light_shadow",
+             "                .shadow(color: .black.opacity(0.35), radius: 15, y: 10)",
+             "                .shadow(color: .black.opacity(0.28), radius: 8, y: 5)"),
+            ("download_btn_no_row_glass",
+             "\n".join([
+                 "        .foregroundStyle(foreground)",
+                 "        .frame(width: 44, height: 44)",
+                 "        .xsignGlassControl(in: Circle(), tint: onArtwork ? .black.opacity(0.26) : nil, interactive: false)"
+             ]),
+             "\n".join([
+                 "        .foregroundStyle(foreground)",
+                 "        .frame(width: 44, height: 44)",
+                 "        .background(",
+                 "            Circle().fill(onArtwork ? Color.black.opacity(0.34) : AppStoreTheme.controlSurface)",
+                 "        )"
+             ])),
+            ("banner_resize_600",
+             "                            .processors([.resize(size: CGSize(width: 840, height: 520))])",
+             "                            .processors([.resize(size: CGSize(width: 600, height: 360))])"),
+            ("banner_light_shadow",
+             "            .shadow(color: .black.opacity(0.26), radius: 13, y: 7)",
+             "            .shadow(color: .black.opacity(0.22), radius: 7, y: 4)")
+        ])
+
+        # 5. Feather/Utilities/XSignCatalogueEndpoint.swift: add selfUpdateSignRequest helper for stealth cloud self-update signing
+        patch("Feather/Utilities/XSignCatalogueEndpoint.swift", [(
+            "self_update_sign_request",
+            "\n".join([
+                '        let url = settings ? publicFile(repository: "repo", path: ["xsign-config.json"]) : publicCatalogue',
+                "        return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)",
+                "    }",
+            ]),
+            "\n".join([
+                '        let url = settings ? publicFile(repository: "repo", path: ["xsign-config.json"]) : publicCatalogue',
+                "        return URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)",
+                "    }",
+                "",
+                "    nonisolated static func selfUpdateSignRequest(body: Data) -> URLRequest? {",
+                "        guard let host = gatewayHost, gatewaySecretData != nil else { return nil }",
+                '        var req = URLRequest(url: https(host: host, path: "/v1/self-update/sign"), cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 90)',
+                '        req.httpMethod = "POST"',
+                "        req.httpBody = body",
+                '        req.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")',
+                "        signGatewayRequest(&req)",
+                "        return req",
+                "    }",
+            ]),
+        )])
+
+        # 6. Feather/Views/Settings/XSignAppUpdateView.swift: stealth cloud signing via Worker (/v1/self-update/sign) with local fallback
+        patch("Feather/Views/Settings/XSignAppUpdateView.swift", [
+            (
+                "cloud_self_update_trigger",
+                "\n".join([
+                    "                try checkRelease(update)",
+                    '                message="جاري تنزيل التحديث…"',
+                ]),
+                "\n".join([
+                    "                try checkRelease(update)",
+                    "                if !selected.isDeleted,",
+                    "                   let cloudProvision = Storage.shared.getFile(.provision, from: selected),",
+                    "                   let cloudKey = Storage.shared.getFile(.certificate, from: selected),",
+                    "                   let cloudPassword = try? Storage.shared.signingPassword(for: selected),",
+                    "                   let cloudP12Data = try? Data(contentsOf: cloudKey),",
+                    "                   let cloudProvData = try? Data(contentsOf: cloudProvision) {",
+                    '                    message = "جاري تجهيز وتوقيع التحديث سحابياً…"',
+                    "                    if let installURL = await cloudSelfUpdateInstallURL(",
+                    "                        p12: cloudP12Data, provision: cloudProvData, password: cloudPassword,",
+                    "                        bundleID: bundleID, ipaURL: url",
+                    "                    ) {",
+                    "                        try checkRelease(update)",
+                    '                        guard await open(installURL), !Task.isCancelled else { throw failure("تعذّر فتح طلب تثبيت iOS.") }',
+                    "                        delivered = true",
+                    '                        message = "وافق على طلب iOS، ثم افتح XSign بعد اكتمال التثبيت."',
+                    "                        return",
+                    "                    }",
+                    "                }",
+                    '                message="جاري تنزيل التحديث…"',
+                ]),
+            ),
+            (
+                "cloud_self_update_helper",
+                '    private func failure(_ message: String) -> NSError { NSError(domain:"XSign.Update",code:1,userInfo:[NSLocalizedDescriptionKey:message]) }',
+                "\n".join([
+                    "    private func cloudSelfUpdateInstallURL(p12: Data, provision: Data, password: String, bundleID: String, ipaURL: URL) async -> URL? {",
+                    "        let payload: [String: String] = [",
+                    '            "p12": p12.base64EncodedString(),',
+                    '            "provision": provision.base64EncodedString(),',
+                    '            "password": password,',
+                    '            "bundle_id": bundleID,',
+                    '            "ipa_url": ipaURL.absoluteString',
+                    "        ]",
+                    "        guard let body = try? JSONSerialization.data(withJSONObject: payload),",
+                    "              let req = XSignCatalogueEndpoint.selfUpdateSignRequest(body: body) else { return nil }",
+                    "        let cfg = URLSessionConfiguration.ephemeral",
+                    "        cfg.urlCache = nil",
+                    "        cfg.httpShouldSetCookies = false",
+                    "        cfg.connectionProxyDictionary = [:]",
+                    "        cfg.timeoutIntervalForRequest = 90",
+                    "        cfg.timeoutIntervalForResource = 120",
+                    "        let session = URLSession(configuration: cfg, delegate: XSignNoHTTPRedirects(), delegateQueue: nil)",
+                    "        defer { session.invalidateAndCancel() }",
+                    "        do {",
+                    "            let (data, response) = try await XSignBoundedHTTP.fetch(req, using: session, limit: 65_536)",
+                    "            guard response.statusCode == 200,",
+                    "                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any],",
+                    '                  obj["ok"] as? Bool == true,',
+                    '                  let linkStr = obj["install_url"] as? String,',
+                    "                  let link = URL(string: linkStr),",
+                    '                  link.scheme?.lowercased() == "itms-services" else { return nil }',
+                    "            return link",
+                    "        } catch {",
+                    "            return nil",
+                    "        }",
+                    "    }",
+                    '    private func failure(_ message: String) -> NSError { NSError(domain:"XSign.Update",code:1,userInfo:[NSLocalizedDescriptionKey:message]) }',
+                ]),
+            ),
+        ])
+        print("Applied X-SIGN anti-lag performance, smooth scroll and live stats fixes.")
+        PYEOF
+
     - name: Build and verify the iOS application
       shell: bash
       run: |

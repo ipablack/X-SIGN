@@ -53,26 +53,12 @@ struct XSignVerifiedSelfUpdate: Sendable {
                 }
             }
             defer {
-                let keepAliveTaskID = bgTaskID
-                let shouldHoldForInstall = delivered
-                if shouldHoldForInstall {
-                    Task { @MainActor in
-                        try? await Task.sleep(nanoseconds: 25_000_000_000)
-                        #if !targetEnvironment(macCatalyst)
-                        BackgroundAudioManager.shared.stop()
-                        #endif
-                        if keepAliveTaskID != .invalid {
-                            UIApplication.shared.endBackgroundTask(keepAliveTaskID)
-                        }
-                    }
-                } else {
-                    #if !targetEnvironment(macCatalyst)
-                    BackgroundAudioManager.shared.stop()
-                    #endif
-                    if bgTaskID != .invalid {
-                        UIApplication.shared.endBackgroundTask(bgTaskID)
-                        bgTaskID = .invalid
-                    }
+                #if !targetEnvironment(macCatalyst)
+                BackgroundAudioManager.shared.stop()
+                #endif
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                    bgTaskID = .invalid
                 }
                 security.finishProtectedTransfer(transfer)
                 busy = false
@@ -270,6 +256,10 @@ struct XSignVerifiedSelfUpdate: Sendable {
     }
     private func install(package: URL, metadata: XSignOTABundleMetadata, release: XSignOwnerUpdate, transfer: UUID) async throws {
         try checkRelease(release)
+        #if !targetEnvironment(macCatalyst)
+        BackgroundAudioManager.shared.start()
+        defer { BackgroundAudioManager.shared.stop() }
+        #endif
         let primaryMode: XSignOTAInstallMode = .selected
         let fallbackMode: XSignOTAInstallMode = primaryMode == .palera ? .xsignDirect : .palera
         let runInstall: (XSignOTAInstallMode) async throws -> Void = { mode in
@@ -328,17 +318,8 @@ private struct XSignUpdateHTTPFailure: LocalizedError {
 private final class XSignUpdateFileDownload: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let destination: URL
     private let maximum: Int64
-    private let lock = NSLock()
     private var continuation: CheckedContinuation<URL,Error>?
     private var saved=false
-    private func resumeOnce(_ result: Result<URL, Error>) {
-        lock.lock()
-        let cont = continuation
-        continuation = nil
-        if case .success = result { saved = true }
-        lock.unlock()
-        cont?.resume(with: result)
-    }
     private var lastProgress=Date.distantPast
     private let progress:(@Sendable(Double)->Void)?
     init(destination:URL,maximum:Int64,progress:(@Sendable(Double)->Void)?) { self.destination=destination;self.maximum=maximum;self.progress=progress }
@@ -355,16 +336,11 @@ private final class XSignUpdateFileDownload: NSObject, URLSessionDownloadDelegat
         return try await withTaskCancellationHandler(operation:{
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
-                delegate.lock.lock()
-                delegate.continuation = continuation
-                delegate.lock.unlock()
-                if Task.isCancelled { delegate.resumeOnce(.failure(CancellationError())) }
+                delegate.continuation=continuation
+                if Task.isCancelled { delegate.continuation=nil;continuation.resume(throwing:CancellationError()) }
                 else { session.downloadTask(with:request).resume() }
             }
-        },onCancel:{
-            session.invalidateAndCancel()
-            delegate.resumeOnce(.failure(CancellationError()))
-        })
+        },onCancel:{ session.invalidateAndCancel() })
     }
     func urlSession(_ session: URLSession,downloadTask:URLSessionDownloadTask,didWriteData bytesWritten:Int64,
                     totalBytesWritten:Int64,totalBytesExpectedToWrite:Int64) {
@@ -390,24 +366,12 @@ private final class XSignUpdateFileDownload: NSObject, URLSessionDownloadDelegat
             guard let size = try location.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                   size > 0, Int64(size) <= maximum else { throw XSignOTAError.invalidPackage }
             try FileManager.default.moveItem(at:location,to:destination);try XSignPrivateFiles.protect(destination)
-            resumeOnce(.success(destination))
-        } catch { resumeOnce(.failure(error)) }
+            saved=true;continuation?.resume(returning:destination);continuation=nil
+        } catch { continuation?.resume(throwing:error);continuation=nil }
     }
     func urlSession(_ session:URLSession,task:URLSessionTask,didCompleteWithError error:Error?) {
-        lock.lock()
-        let isSaved = saved
-        lock.unlock()
-        if !isSaved { resumeOnce(.failure(error ?? URLError(.cannotDecodeContentData))) }
+        if !saved { continuation?.resume(throwing:error ?? URLError(.cannotDecodeContentData));continuation=nil }
     }
-}
-
-struct XSignUpdateUIState: Equatable {
-    let visible: Bool
-    let busy: Bool
-    let delivered: Bool
-    let isError: Bool
-    let progress: Double?
-    let message: String
 }
 
 struct XSignAppUpdateView: View {
@@ -418,26 +382,6 @@ struct XSignAppUpdateView: View {
     @StateObject private var updater=XSignAppUpdater()
     var isRequired = false
     private var release: XSignOwnerUpdate? { isRequired ? remote.requiredRelease : remote.optionalRelease }
-
-    private func uiState(for release: XSignOwnerUpdate) -> XSignUpdateUIState {
-        let missingDataMsg = !release.installable
-            ? "بيانات ملف التحديث غير مكتملة في لوحة التحكم. أعد فحص رابط IPA وانشر التحديث مجدداً."
-            : nil
-        let netMsg = security.packageNetworkFailure.map { xsignText($0) }
-        let updaterMsg = updater.message.isEmpty ? nil : xsignText(updater.message)
-        let finalMessage = missingDataMsg ?? netMsg ?? updaterMsg ?? ""
-        let isError = (missingDataMsg != nil) || (netMsg != nil) || (!updater.busy && !updater.delivered && !finalMessage.isEmpty)
-        let visible = updater.busy || updater.delivered || !finalMessage.isEmpty
-        return XSignUpdateUIState(
-            visible: visible,
-            busy: updater.busy,
-            delivered: updater.delivered,
-            isError: isError,
-            progress: updater.progress,
-            message: finalMessage
-        )
-    }
-
     var body: some View {
         Group {
             if let release,
@@ -445,17 +389,36 @@ struct XSignAppUpdateView: View {
                 let actionAvailable = !updater.busy
                 let hasCustomAction = custom.contains("xsign-update://install")
                 let install = { if actionAvailable { updater.start(release) } }
-                let state = uiState(for: release)
+                let showOverlay = !hasCustomAction || !release.installable || security.packageNetworkFailure != nil || (updater.busy && !updater.delivered) || !updater.message.isEmpty
                 ZStack(alignment: .bottom) {
-                    XSignUpdateHTML(html: custom, state: state, onInstall: install)
+                    XSignUpdateHTML(html: custom, onInstall: install)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .ignoresSafeArea()
-                    if !hasCustomAction {
-                        Button(action: install) { Text(xsignText("تثبيت")).frame(maxWidth: .infinity) }
-                            .buttonStyle(XSignInstallButtonStyle())
-                            .disabled(!actionAvailable)
-                            .padding(.horizontal, 20)
-                            .padding(.bottom, 20)
+                    if showOverlay {
+                        VStack(spacing: 12) {
+                            if !hasCustomAction {
+                                Button(action: install) { Text(xsignText("تثبيت")).frame(maxWidth: .infinity) }
+                                    .buttonStyle(XSignInstallButtonStyle())
+                                    .disabled(!actionAvailable)
+                            }
+                            if !release.installable {
+                                Text("بيانات ملف التحديث غير مكتملة في لوحة التحكم. أعد فحص رابط IPA وانشر التحديث مجدداً.")
+                                    .font(.footnote).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                            }
+                            if let networkFailure = security.packageNetworkFailure {
+                                Text(xsignText(networkFailure)).font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if updater.busy && !updater.delivered {
+                                if let progress = updater.progress { ProgressView(value: progress) }
+                                else { ProgressView() }
+                            }
+                            if !updater.message.isEmpty {
+                                Text(xsignText(updater.message)).font(.footnote).multilineTextAlignment(.center)
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity)
+                        .background(.ultraThinMaterial)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -470,22 +433,35 @@ struct XSignAppUpdateView: View {
                 let info = notes.flatMap { $0.isEmpty ? nil : $0 }
                     ?? xsignText("ثبّت الإصدار ووافق على طلب iOS.")
                 let install = { if actionAvailable { updater.start(release) } }
-                let state = uiState(for: release)
-                XSignUpdateHTML(
-                    html: XSignInstallPageHTML.page(
-                        heading: heading,
-                        name: name,
-                        version: version,
-                        details: info,
-                        canInstall: actionAvailable,
-                        button: xsignText("تثبيت"),
-                        tintHex: tintHex
-                    ),
-                    state: state,
-                    onInstall: install
-                )
+                let showOverlay = !release.installable || security.packageNetworkFailure != nil || (updater.busy && !updater.delivered) || !updater.message.isEmpty
+                ZStack(alignment: .bottom) {
+                    XSignUpdateHTML(html: XSignInstallPageHTML.page(heading: heading, name: name, version: version,
+                        details: info, canInstall: actionAvailable, button: xsignText("تثبيت"), tintHex: tintHex), onInstall: install)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+                    if showOverlay {
+                        VStack(spacing: 12) {
+                            if !release.installable {
+                                Text("بيانات ملف التحديث غير مكتملة في لوحة التحكم. أعد فحص رابط IPA وانشر التحديث مجدداً.")
+                                    .font(.footnote).multilineTextAlignment(.center).foregroundStyle(.secondary)
+                            }
+                            if let networkFailure = security.packageNetworkFailure {
+                                Text(xsignText(networkFailure)).font(.footnote).foregroundStyle(.secondary)
+                            }
+                            if updater.busy && !updater.delivered {
+                                if let progress = updater.progress { ProgressView(value: progress) }
+                                else { ProgressView() }
+                            }
+                            if !updater.message.isEmpty {
+                                Text(xsignText(updater.message)).font(.footnote).multilineTextAlignment(.center)
+                            }
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity)
+                        .background(.ultraThinMaterial)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
             } else {
                 ScrollView {
                     VStack(spacing:16) {
@@ -525,9 +501,10 @@ struct XSignAppUpdateView: View {
             }
         }
         .xsignPageBackground()
+
         .sheet(isPresented:$updater.needsCertificate,onDismiss:{ updater.certificateSetupFinished() }) { CertificatesAddView() }
-        .interactiveDismissDisabled(isRequired || updater.busy)
-        .onDisappear { if !updater.delivered { updater.cancel() } }
+        .interactiveDismissDisabled(updater.busy)
+        .onDisappear { updater.cancel() }
         .onChange(of: release?.installIdentity) { _ in updater.releaseChanged() }
         .onChange(of: security.isVPNOrProxyDetected) { blocked in
             if blocked { updater.releaseChanged() }
@@ -558,14 +535,13 @@ enum XSignInstallPageHTML {
     }
 
     static func document(_ fragment: String) -> String {
-        "<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,minimum-scale=1,user-scalable=no,viewport-fit=cover'><meta name='color-scheme' content='light dark'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none';style-src 'unsafe-inline';img-src data:;form-action 'none';base-uri 'none'\"><style>*{-webkit-user-select:none!important;user-select:none!important;-webkit-touch-callout:none!important;-webkit-user-drag:none!important;}html,body{margin:0;padding:0;width:100%;height:100%;min-height:100%;overflow-x:hidden;touch-action:pan-y;-webkit-text-size-adjust:100%!important;}</style></head><body>" + String(fragment.prefix(100000)) + "</body></html>"
+        "<!doctype html><html lang='ar' dir='rtl'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,viewport-fit=cover'><meta name='color-scheme' content='light dark'><meta http-equiv='Content-Security-Policy' content=\"default-src 'none';style-src 'unsafe-inline';img-src data:;form-action 'none';base-uri 'none'\"><style>html,body{margin:0;padding:0;width:100%;height:100%;min-height:100%;overflow-x:hidden;}</style></head><body>" + String(fragment.prefix(100000)) + "</body></html>"
     }
 }
 
 struct XSignUpdateHTML: UIViewRepresentable {
     @Environment(\.colorScheme) private var scheme
     let html: String
-    let state: XSignUpdateUIState
     let onInstall: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator(onInstall:onInstall) }
     func makeUIView(context:Context)->WKWebView {
@@ -574,139 +550,31 @@ struct XSignUpdateHTML: UIViewRepresentable {
         let view=WKWebView(frame:.zero,configuration:config)
         view.isOpaque=false;view.backgroundColor = .clear;view.navigationDelegate=context.coordinator
         view.allowsLinkPreview=false
-        view.allowsBackForwardNavigationGestures=false
-        view.scrollView.backgroundColor = .clear
-        view.scrollView.isScrollEnabled = true
-        view.scrollView.bounces = false
-        view.scrollView.bouncesZoom = false
-        view.scrollView.minimumZoomScale = 1.0
-        view.scrollView.maximumZoomScale = 1.0
-        view.scrollView.pinchGestureRecognizer?.isEnabled = false
-        view.scrollView.showsVerticalScrollIndicator = false
-        view.scrollView.showsHorizontalScrollIndicator = false
-        view.scrollView.contentInsetAdjustmentBehavior = .never
+		view.scrollView.backgroundColor = .clear
+		view.scrollView.isScrollEnabled = true
+		view.scrollView.bounces = true
+		view.scrollView.showsVerticalScrollIndicator = false
+		view.scrollView.contentInsetAdjustmentBehavior = .never
         return view
     }
     func updateUIView(_ view:WKWebView,context:Context) {
         context.coordinator.onInstall=onInstall
-        context.coordinator.latestState=state
         view.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
         let content=XSignInstallPageHTML.document(html)
         if context.coordinator.lastHTML != content {
-            context.coordinator.lastHTML=content
-            context.coordinator.pageReady=false
-            view.loadHTMLString(content,baseURL:nil)
-        } else if context.coordinator.pageReady {
-            context.coordinator.applyState(state, to: view)
+            context.coordinator.lastHTML=content;view.loadHTMLString(content,baseURL:nil)
         }
     }
     final class Coordinator: NSObject, WKNavigationDelegate {
         var lastHTML=""
-        var pageReady=false
-        var latestState: XSignUpdateUIState?
         var onInstall: () -> Void
         init(onInstall:@escaping()->Void) { self.onInstall=onInstall }
-
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            pageReady = true
-            if let state = latestState {
-                applyState(state, to: webView)
-            }
-        }
-
-        func applyState(_ state: XSignUpdateUIState, to webView: WKWebView) {
-            let payload: [String: Any] = [
-                "visible": state.visible,
-                "busy": state.busy,
-                "delivered": state.delivered,
-                "isError": state.isError,
-                "hasProgress": state.progress != nil,
-                "progress": max(0.0, min(1.0, state.progress ?? 0.0)),
-                "message": state.message
-            ]
-            guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
-                  let json = String(data: jsonData, encoding: .utf8) else { return }
-            let script = """
-            (function(s){
-              var box = document.getElementById('xsign-progress-box');
-              var txt = document.getElementById('xsign-status-text');
-              var pct = document.getElementById('xsign-percent-text');
-              var fill = document.getElementById('xsign-progress-fill');
-              var btn = document.getElementById('xsign-install-btn') || document.querySelector('a.install-action');
-              var lbl = document.getElementById('xsign-install-label');
-              if (!box) {
-                var host = (btn && btn.parentElement) || document.body;
-                box = document.createElement('div');
-                box.id = 'xsign-progress-box';
-                box.style.cssText = 'margin:10px 0;padding:10px 12px;border-radius:14px;background:#F4F8FF;border:1px solid #E3ECF9;color:#0B1B3B;font-family:-apple-system,sans-serif;direction:rtl;';
-                var head = document.createElement('div');
-                head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;';
-                txt = document.createElement('span');
-                txt.id = 'xsign-status-text';
-                txt.style.cssText = 'font-size:12.5px;font-weight:700;';
-                pct = document.createElement('span');
-                pct.id = 'xsign-percent-text';
-                pct.style.cssText = 'font-size:12px;font-weight:800;color:#115CE0;direction:ltr;';
-                head.appendChild(txt); head.appendChild(pct);
-                var tr = document.createElement('div');
-                tr.style.cssText = 'position:relative;width:100%;height:7px;border-radius:999px;background:#DCE8FA;overflow:hidden;';
-                fill = document.createElement('div');
-                fill.id = 'xsign-progress-fill';
-                fill.style.cssText = 'position:absolute;top:0;right:0;height:100%;width:0%;border-radius:999px;background:#115CE0;transition:width .22s ease;';
-                tr.appendChild(fill);
-                box.appendChild(head); box.appendChild(tr);
-                if (btn && btn.parentElement === host) { host.insertBefore(box, btn); }
-                else { host.appendChild(box); }
-              }
-              box.hidden = !s.visible;
-              box.classList.toggle('is-error', !!s.isError);
-              box.classList.toggle('is-done', !!s.delivered);
-              if (txt) { txt.textContent = s.message || (s.busy ? 'جاري تجهيز التحديث...' : ''); }
-              if (pct) {
-                if (s.delivered) { pct.textContent = '100%'; }
-                else if (s.hasProgress && s.busy) { pct.textContent = Math.round(s.progress * 100) + '%'; }
-                else { pct.textContent = ''; }
-              }
-              if (fill) {
-                if (s.delivered) {
-                  fill.classList.remove('is-indeterminate');
-                  fill.style.width = '100%';
-                } else if (s.hasProgress && s.busy) {
-                  fill.classList.remove('is-indeterminate');
-                  fill.style.width = Math.max(4, Math.round(s.progress * 100)) + '%';
-                } else if (s.busy) {
-                  fill.style.width = '';
-                  fill.classList.add('is-indeterminate');
-                } else {
-                  fill.classList.remove('is-indeterminate');
-                  fill.style.width = '0%';
-                }
-              }
-              if (btn) {
-                btn.classList.toggle('is-busy', !!s.busy);
-                btn.setAttribute('aria-disabled', s.busy ? 'true' : 'false');
-              }
-              if (lbl) {
-                lbl.textContent = s.busy ? 'جاري تجهيز التحديث...' : (s.delivered ? 'إعادة إرسال طلب التثبيت' : 'تثبيت التحديث الآن');
-              }
-            })(\(json));
-            """
-            webView.evaluateJavaScript(script, in: nil, in: .defaultClient) { _ in }
-        }
-
         func webView(_ webView:WKWebView,decidePolicyFor action:WKNavigationAction,
                      decisionHandler:@escaping(WKNavigationActionPolicy)->Void) {
-            if action.navigationType == .linkActivated, action.sourceFrame.isMainFrame, action.targetFrame?.isMainFrame != false,
-               let url = action.request.url {
-                let scheme = url.scheme?.lowercased() ?? ""
-                if scheme == "xsign-update", url.host?.lowercased() == "install" {
-                    decisionHandler(.cancel); onInstall(); return
-                }
-                if scheme == "https" || scheme == "tg" {
-                    decisionHandler(.cancel)
-                    UIApplication.shared.open(url, options: [:], completionHandler: nil)
-                    return
-                }
+            if action.navigationType == .linkActivated,action.sourceFrame.isMainFrame,action.targetFrame?.isMainFrame != false,
+               action.request.url?.scheme?.lowercased() == "xsign-update",
+               action.request.url?.host?.lowercased() == "install" {
+                decisionHandler(.cancel);onInstall();return
             }
             decisionHandler(action.navigationType == .other && action.request.url?.absoluteString == "about:blank" ? .allow : .cancel)
         }
